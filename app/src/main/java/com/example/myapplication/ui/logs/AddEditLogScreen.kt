@@ -423,14 +423,16 @@ fun AddEditLogScreen(
                         selectedTagsList.forEach { tag ->
                             val tagColor = parseColor(tag.color)
                             Surface(
+                                onClick = { selectedTagIds = selectedTagIds - tag.id },
                                 shape = RoundedCornerShape(6.dp),
                                 color = tagColor.copy(alpha = 0.18f),
-                                border = BorderStroke(1.dp, tagColor.copy(alpha = 0.7f))
+                                border = BorderStroke(1.dp, tagColor.copy(alpha = 0.7f)),
+                                modifier = Modifier.testTag("remove_tag_chip_${tag.name}")
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                                    modifier = Modifier.padding(start = 10.dp, end = 7.dp, top = 5.dp, bottom = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Text(
                                         text = "#",
@@ -450,10 +452,7 @@ fun AddEditLogScreen(
                                         imageVector = Icons.Default.Close,
                                         contentDescription = "Remove #${tag.name}",
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier
-                                            .minimumInteractiveComponentSize()
-                                            .size(14.dp)
-                                            .clickable { selectedTagIds = selectedTagIds - tag.id }
+                                        modifier = Modifier.size(13.dp)
                                     )
                                 }
                             }

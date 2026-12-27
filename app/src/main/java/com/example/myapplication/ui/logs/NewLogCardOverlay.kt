@@ -527,30 +527,38 @@ fun NewLogCardOverlay(
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     selectedTagsList.forEach { tag ->
+                                        val tagColor = parseColor(tag.color)
                                         Surface(
+                                            onClick = { selectedTagIds = selectedTagIds - tag.id },
                                             shape = CircleShape,
                                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                                            modifier = Modifier.testTag("remove_tag_chip_${tag.name}")
                                         ) {
                                             Row(
-                                                modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                                modifier = Modifier.padding(start = 9.dp, end = 7.dp, top = 4.dp, bottom = 4.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                                             ) {
-                                                Text(
-                                                    text = "#${tag.name}",
-                                                    fontFamily = SpaceMonoFontFamily,
-                                                    fontSize = 11.sp,
-                                                    color = MaterialTheme.colorScheme.onSurface
-                                                )
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        text = "#",
+                                                        fontFamily = SpaceMonoFontFamily,
+                                                        fontSize = 11.sp,
+                                                        color = tagColor
+                                                    )
+                                                    Text(
+                                                        text = tag.name,
+                                                        fontFamily = SpaceMonoFontFamily,
+                                                        fontSize = 11.sp,
+                                                        color = MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                }
                                                 Icon(
                                                     imageVector = Icons.Default.Close,
                                                     contentDescription = "Remove #${tag.name}",
                                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier
-                                                        .minimumInteractiveComponentSize()
-                                                        .size(13.dp)
-                                                        .clickable { selectedTagIds = selectedTagIds - tag.id }
+                                                    modifier = Modifier.size(12.dp)
                                                 )
                                             }
                                         }
