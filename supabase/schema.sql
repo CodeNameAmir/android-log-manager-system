@@ -1223,6 +1223,7 @@ $$;
 -- 7. Workspace, Categories, Tags, Logs, Import/Export & API Tokens RPCs
 -- -----------------------------------------------------------------------------
 
+DROP FUNCTION IF EXISTS public.lb_get_workspace(text, integer, integer, text, uuid, text[], text, date, boolean);
 CREATE OR REPLACE FUNCTION public.lb_get_workspace(
   p_token text,
   p_page integer DEFAULT 1,
@@ -1824,6 +1825,7 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.lb_export_logs(text, text, uuid, text[], text, date, boolean);
 DROP FUNCTION IF EXISTS public.lb_export_logs(text);
 CREATE OR REPLACE FUNCTION public.lb_export_logs(p_token text)
 RETURNS jsonb
