@@ -245,7 +245,7 @@ class SupabaseLogService(
     private var tokenUpdatedListener: (suspend (CloudProvider, String) -> Unit)? = null
 
     @Volatile
-    private var sessionExpiredListener: (suspend (CloudProvider) -> Unit)? = null
+    private var sessionExpiredListener: (suspend (CloudProvider, String?) -> Unit)? = null
 
     @Volatile
     private var networkAvailabilityProvider: (() -> Boolean)? = null
@@ -282,10 +282,14 @@ class SupabaseLogService(
     }
 
     fun setSessionExpiredListener(listener: suspend () -> Unit) {
-        sessionExpiredListener = { _ -> listener() }
+        sessionExpiredListener = { _, _ -> listener() }
     }
 
     fun setScopedSessionExpiredListener(listener: suspend (CloudProvider) -> Unit) {
+        sessionExpiredListener = { provider, _ -> listener(provider) }
+    }
+
+    fun setScopedSessionExpiredWithReasonListener(listener: suspend (CloudProvider, String?) -> Unit) {
         sessionExpiredListener = listener
     }
 
@@ -446,16 +450,43 @@ class SupabaseLogService(
             raw.contains("UNAUTHORIZED: Account not found", ignoreCase = true)
     }
 
-    private suspend fun handleSessionUnauthorizedIfNeeded(e: Exception, provider: CloudProvider = effectiveProvider()) {
+    private suspend fun handleSessionUnauthorizedIfNeeded(
+        e: Exception,
+        provider: CloudProvider = effectiveProvider(),
+        failedToken: String? = null,
+        source: String = "rpc"
+    ) {
         val raw = e.localizedMessage ?: e.message ?: ""
-        if (isSessionUnauthorizedError(raw) && inIsolatedScope.get() != true && coroutineToken.get().isNullOrBlank()) {
-            sessionToken = null
-            cachedWorkspace = null
+        if (!isSessionUnauthorizedError(raw) || inIsolatedScope.get() == true || !coroutineToken.get().isNullOrBlank()) {
+            return
+        }
+        val activeMemToken = sessionToken
+        if (!failedToken.isNullOrBlank() && !activeMemToken.isNullOrBlank() && failedToken != activeMemToken) {
             try {
-                sessionExpiredListener?.invoke(provider)
-            } catch (_: Exception) {
-                // ignore
+                Log.i(tag, "Ignoring stale UNAUTHORIZED from $source for superseded token on ${provider.shortLabel}")
+            } catch (_: RuntimeException) {
+                // ignore in JVM tests
             }
+            return
+        }
+        val detail = raw
+            .split(Regex("\\s+(?:URL|Headers|Code|Hint|Details):"))
+            .firstOrNull()
+            ?.trim()
+            ?.take(180)
+            .orEmpty()
+        val reason = "Session rejected by ${provider.shortLabel} ($source): ${detail.ifBlank { "UNAUTHORIZED" }}"
+        try {
+            Log.w(tag, reason)
+        } catch (_: RuntimeException) {
+            // ignore in JVM tests
+        }
+        sessionToken = null
+        cachedWorkspace = null
+        try {
+            sessionExpiredListener?.invoke(provider, reason)
+        } catch (_: Exception) {
+            // ignore
         }
     }
 
@@ -466,9 +497,10 @@ class SupabaseLogService(
 
         val raw = (e.localizedMessage ?: e.message ?: e.javaClass.simpleName).trim()
         val firstSection = raw
-            .substringBefore("\nURL:")
-            .substringBefore("\nHeaders:")
-            .trim()
+            .split(Regex("\\s+(?:URL|Headers):"))
+            .firstOrNull()
+            ?.trim()
+            .orEmpty()
 
         val isNetworkError = listOf(
             "UnknownHostException",
@@ -578,7 +610,7 @@ class SupabaseLogService(
             Log.e(tag, "testConnection (lb_me) failed", e)
             val raw = e.localizedMessage ?: e.message ?: ""
             val msg = formatSupabaseError(e, "lb_me")
-            handleSessionUnauthorizedIfNeeded(e)
+            handleSessionUnauthorizedIfNeeded(e, provider = provider, failedToken = token, source = "lb_me")
             val status = if (isSessionUnauthorizedError(raw) || !hasActiveSession()) {
                 SupabaseConnectionStatus.SessionRequired(msg)
             } else {
@@ -1034,7 +1066,7 @@ class SupabaseLogService(
             )
         } catch (e: Exception) {
             Log.e(tag, "lb_me failed", e)
-            handleSessionUnauthorizedIfNeeded(e, provider)
+            handleSessionUnauthorizedIfNeeded(e, provider = provider, failedToken = token, source = "lb_me")
             null
         }
     }
@@ -1099,7 +1131,7 @@ class SupabaseLogService(
             }
         } catch (e: Exception) {
             Log.e(tag, "lb_change_password failed", e)
-            handleSessionUnauthorizedIfNeeded(e, provider)
+            handleSessionUnauthorizedIfNeeded(e, provider = provider, failedToken = token, source = "lb_change_password")
             SupabasePasswordChangeResult(false, errorMessage = formatSupabaseError(e, "lb_change_password"))
         }
     }
@@ -1160,10 +1192,17 @@ class SupabaseLogService(
                         authJson.decodeFromString<PostgrestErrorDto>(response.body)
                     }.getOrNull()
                     if (errDto?.message?.contains("UNAUTHORIZED", ignoreCase = true) == true) {
-                        if (inIsolatedScope.get() != true && coroutineToken.get().isNullOrBlank()) {
+                        val activeMemToken = sessionToken
+                        if (inIsolatedScope.get() != true && coroutineToken.get().isNullOrBlank() &&
+                            (activeMemToken.isNullOrBlank() || activeMemToken == token)
+                        ) {
                             sessionToken = null
                             cachedWorkspace = null
-                            sessionExpiredListener?.invoke(provider)
+                            val detail = errDto?.message?.trim()?.take(180).orEmpty()
+                            sessionExpiredListener?.invoke(
+                                provider,
+                                "Session rejected by ${provider.shortLabel} (lb_delete_account): ${detail.ifBlank { "UNAUTHORIZED" }}"
+                            )
                         }
                         SupabaseDeleteAccountResult(false, errorMessage = "Session expired. Please sign in again.")
                     } else {
@@ -1312,7 +1351,7 @@ class SupabaseLogService(
                 Log.e(tag, "lb_get_workspace failed", e)
                 val raw = e.localizedMessage ?: e.message ?: ""
                 val msg = formatSupabaseError(e, "lb_get_workspace")
-                handleSessionUnauthorizedIfNeeded(e)
+                handleSessionUnauthorizedIfNeeded(e, provider = provider, failedToken = token, source = "lb_get_workspace")
                 if (!isolated) {
                     _workspaceError.value = msg
                     _connectionStatus.value = if (isSessionUnauthorizedError(raw) || !hasActiveSession()) {
@@ -1871,7 +1910,7 @@ class SupabaseLogService(
             ).decodeAs<List<LbApiTokenDto>>()
         } catch (e: Exception) {
             Log.e(tag, "lb_list_api_tokens failed", e)
-            handleSessionUnauthorizedIfNeeded(e)
+            handleSessionUnauthorizedIfNeeded(e, provider = effectiveProvider(), failedToken = token, source = "lb_list_api_tokens")
             emptyList()
         }
     }

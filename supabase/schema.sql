@@ -31,6 +31,7 @@
 -- -----------------------------------------------------------------------------
 -- 1. Extensions
 -- -----------------------------------------------------------------------------
+CREATE SCHEMA IF NOT EXISTS extensions;
 CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 
 -- -----------------------------------------------------------------------------
@@ -1620,6 +1621,7 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.lb_update_log(text, uuid, text, uuid, boolean, text[], boolean);
 CREATE OR REPLACE FUNCTION public.lb_update_log(
   p_token text,
   p_id uuid,
@@ -1673,6 +1675,7 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.lb_delete_log(text, uuid);
 CREATE OR REPLACE FUNCTION public.lb_delete_log(p_token text, p_id uuid)
 RETURNS boolean
 LANGUAGE plpgsql
@@ -1689,6 +1692,7 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.lb_toggle_pin(text, uuid);
 CREATE OR REPLACE FUNCTION public.lb_toggle_pin(p_token text, p_id uuid)
 RETURNS boolean
 LANGUAGE plpgsql
@@ -1708,6 +1712,7 @@ END;
 $$;
 
 -- Import / Export
+DROP FUNCTION IF EXISTS public.lb_import_logs(text, jsonb);
 CREATE OR REPLACE FUNCTION public.lb_import_logs(p_token text, p_records jsonb)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1819,6 +1824,7 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.lb_export_logs(text);
 CREATE OR REPLACE FUNCTION public.lb_export_logs(p_token text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1838,6 +1844,7 @@ END;
 $$;
 
 -- API Tokens (stored hashed; raw_token returned ONLY once upon creation)
+DROP FUNCTION IF EXISTS public.lb_list_api_tokens(text);
 CREATE OR REPLACE FUNCTION public.lb_list_api_tokens(p_token text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1866,6 +1873,7 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.lb_create_api_token(text, text);
 CREATE OR REPLACE FUNCTION public.lb_create_api_token(p_token text, p_name text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1898,6 +1906,7 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.lb_delete_api_token(text, uuid);
 CREATE OR REPLACE FUNCTION public.lb_delete_api_token(p_token text, p_id uuid)
 RETURNS boolean
 LANGUAGE plpgsql

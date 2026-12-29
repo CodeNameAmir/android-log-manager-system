@@ -30,6 +30,9 @@ import com.example.myapplication.util.PasswordUtils
 import com.example.myapplication.util.TokenCipher
 import java.io.File
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
@@ -112,6 +115,13 @@ class UserManager(
     @Volatile
     private var startupEphemeralCheckDone: Boolean = false
 
+    private val _sessionExpiredMessage = MutableStateFlow<String?>(null)
+    val sessionExpiredMessage: StateFlow<String?> = _sessionExpiredMessage.asStateFlow()
+
+    fun clearSessionExpiredMessage() {
+        _sessionExpiredMessage.value = null
+    }
+
     private val tokenVault = CloudProfileTokenVault(
         backingStore = object : ProviderTokenBackingStore {
             override suspend fun read(key: String): String? =
@@ -188,7 +198,10 @@ class UserManager(
         supabaseLogService.setNetworkAvailabilityProvider {
             isInternetAvailable()
         }
-        supabaseLogService.setScopedSessionExpiredListener { expiredProvider ->
+        supabaseLogService.setScopedSessionExpiredWithReasonListener { expiredProvider, reason ->
+            if (!reason.isNullOrBlank()) {
+                _sessionExpiredMessage.value = reason
+            }
             context.dataStore.edit { prefs ->
                 prefs.remove(tokenKeyFor(expiredProvider))
                 prefs.remove(userIdKeyFor(expiredProvider))
@@ -569,7 +582,8 @@ class UserManager(
         val provider = cloudProvider.first()
         if (!SupabaseManager.isConfigured(provider)) return
 
-        if (!supabaseLogService.hasActiveSession()) {
+        val tokenAtStart = supabaseLogService.getActiveToken()
+        if (tokenAtStart.isNullOrBlank()) {
             logout()
             return
         }
@@ -580,14 +594,18 @@ class UserManager(
         }
 
         val remoteUser = supabaseLogService.fetchMe()
+        val tokenAfter = supabaseLogService.getActiveToken()
         if (remoteUser != null) {
+            if (tokenAfter != null && tokenAfter != tokenAtStart) {
+                // User signed into a newer session while startup check was in flight.
+                return
+            }
             // Keep cloud accounts strictly isolated from the local SQLite users table.
-            val currentToken = supabaseLogService.getActiveToken()
             saveSession(
                 userId = remoteUser.id,
                 username = remoteUser.username,
                 mustChangePassword = remoteUser.mustChangePassword,
-                supabaseToken = currentToken,
+                supabaseToken = tokenAfter ?: tokenAtStart,
                 mode = DatabaseMode.SUPABASE,
                 cloudProvider = provider
             )
@@ -654,6 +672,7 @@ class UserManager(
                 return when (val result = supabaseLogService.login(cleanUsername, passwordPlain, provider = provider)) {
                     is SupabaseLoginResult.Success -> {
                         val remoteUser = result.user
+                        _sessionExpiredMessage.value = null
                         supabaseLogService.setActiveProvider(provider)
                         supabaseLogService.setSessionToken(result.sessionToken)
                         ephemeralSessionActiveInProcess = !rememberMe
@@ -784,6 +803,7 @@ class UserManager(
                 return when (val result = supabaseLogService.loginWithGoogle(idToken, provider = provider)) {
                     is SupabaseLoginResult.Success -> {
                         val remoteUser = result.user
+                        _sessionExpiredMessage.value = null
                         supabaseLogService.setActiveProvider(provider)
                         supabaseLogService.setSessionToken(result.sessionToken)
                         ephemeralSessionActiveInProcess = !rememberMe

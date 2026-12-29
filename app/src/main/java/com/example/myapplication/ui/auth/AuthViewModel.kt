@@ -147,6 +147,14 @@ class AuthViewModel(
     init {
         refreshLocalUsersState()
         viewModelScope.launch {
+            userManager.sessionExpiredMessage.collect { msg ->
+                if (!msg.isNullOrBlank()) {
+                    _error.value = msg
+                    userManager.clearSessionExpiredMessage()
+                }
+            }
+        }
+        viewModelScope.launch {
             userManager.validateSessionOnStartup()
         }
     }

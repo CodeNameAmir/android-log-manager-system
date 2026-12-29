@@ -1,11 +1,14 @@
 package com.example.myapplication.ui.auth
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -142,6 +145,8 @@ fun LoginScreen(
     var showPrivacyDialog by rememberSaveable { mutableStateOf(false) }
     var showProviderConfigDialog by rememberSaveable { mutableStateOf(false) }
     var addressCopied by remember { mutableStateOf(false) }
+    var googleSignInInProgress by remember { mutableStateOf(false) }
+    var googleSignInInlineError by remember { mutableStateOf<String?>(null) }
     val isDarkTheme = true
 
     val currentDbMode by viewModel.databaseMode.collectAsStateWithLifecycle()
@@ -258,21 +263,29 @@ fun LoginScreen(
     }
 
     fun launchGoogleSignIn() {
-        if (loading) return
+        if (loading || googleSignInInProgress) return
+        googleSignInInlineError = null
         if (!googleSignInConfigured) {
             showProviderConfigDialog = true
             return
         }
+        val activityContext = context.findActivity() ?: run {
+            val msg = "Unable to open Google Sign-In from this screen context."
+            googleSignInInlineError = msg
+            viewModel.showAuthError(msg)
+            return
+        }
         viewModel.clearMessages()
+        googleSignInInProgress = true
         coroutineScope.launch {
             try {
-                val credentialManager = CredentialManager.create(context)
+                val credentialManager = CredentialManager.create(activityContext)
                 val option = GetSignInWithGoogleOption.Builder(resolvedGoogleClientId)
                     .build()
                 val request = GetCredentialRequest.Builder()
                     .addCredentialOption(option)
                     .build()
-                val result = credentialManager.getCredential(context = context, request = request)
+                val result = credentialManager.getCredential(context = activityContext, request = request)
                 val credential = result.credential
                 if (credential is CustomCredential &&
                     credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
@@ -281,17 +294,48 @@ fun LoginScreen(
                     viewModel.loginWithGoogle(
                         idToken = googleCred.idToken,
                         rememberMe = rememberMe,
-                        onSuccess = onLoginSuccess
+                        onSuccess = {
+                            googleSignInInlineError = null
+                            onLoginSuccess()
+                        }
                     )
                 } else {
-                    viewModel.showAuthError("Unexpected credential type returned by Google.")
+                    val msg = "Unexpected credential type returned by Google (${credential.type})."
+                    googleSignInInlineError = msg
+                    viewModel.showAuthError(msg)
                 }
-            } catch (_: GetCredentialCancellationException) {
-                // User dismissed account picker; keep UI quiet.
+            } catch (e: GetCredentialCancellationException) {
+                val raw = (e.errorMessage?.toString() ?: e.message.orEmpty()).trim()
+                Log.w("GoogleSignIn", "GetCredentialCancellationException: type=${e.type}, msg=$raw", e)
+                val isConfigOrAuthError = raw.contains("28444") ||
+                    raw.contains("developer console", ignoreCase = true) ||
+                    raw.contains("sha", ignoreCase = true) ||
+                    raw.contains("reauth", ignoreCase = true) ||
+                    raw.contains("failed", ignoreCase = true) ||
+                    raw.contains("error", ignoreCase = true) ||
+                    raw.contains("misconfigured", ignoreCase = true) ||
+                    raw.contains("16:", ignoreCase = true) ||
+                    raw.contains("10:", ignoreCase = true)
+                if (isConfigOrAuthError) {
+                    val msg = "Google Sign-In failed ($raw). Add an Android OAuth client for package com.cna.logbook with your app SHA-1 in the same Google Cloud project."
+                    googleSignInInlineError = msg
+                    viewModel.showAuthError(msg)
+                } else {
+                    googleSignInInlineError = "Google Sign-In was cancelled (${raw.ifBlank { "no credential returned" }}). If you selected an account, verify that package com.cna.logbook and its SHA-1 are added as an Android OAuth client in Google Cloud Console."
+                }
             } catch (e: GetCredentialException) {
-                viewModel.showAuthError(e.localizedMessage ?: "Google Sign-In failed.")
+                val raw = (e.errorMessage?.toString() ?: e.localizedMessage.orEmpty()).trim()
+                Log.w("GoogleSignIn", "GetCredentialException: type=${e.type}, msg=$raw", e)
+                val msg = raw.ifBlank { "Google Sign-In failed (${e.type})." }
+                googleSignInInlineError = msg
+                viewModel.showAuthError(msg)
             } catch (e: Exception) {
-                viewModel.showAuthError(e.localizedMessage ?: "Google Sign-In is unavailable on this device.")
+                Log.w("GoogleSignIn", "Unexpected Google Sign-In failure", e)
+                val msg = e.localizedMessage ?: "Google Sign-In is unavailable on this device."
+                googleSignInInlineError = msg
+                viewModel.showAuthError(msg)
+            } finally {
+                googleSignInInProgress = false
             }
         }
     }
@@ -883,7 +927,7 @@ fun LoginScreen(
 
                                             OutlinedButton(
                                                 onClick = { launchGoogleSignIn() },
-                                                enabled = !loading,
+                                                enabled = !loading && !googleSignInInProgress,
                                                 shape = RoundedCornerShape(12.dp),
                                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                                 colors = ButtonDefaults.outlinedButtonColors(
@@ -894,23 +938,52 @@ fun LoginScreen(
                                                     .height(48.dp)
                                                     .testTag("google_sign_in_button")
                                             ) {
+                                                if (googleSignInInProgress) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(16.dp),
+                                                        strokeWidth = 2.dp,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Spacer(modifier = Modifier.width(10.dp))
+                                                    Text(
+                                                        text = "Opening Google…",
+                                                        fontFamily = GeistFontFamily,
+                                                        fontWeight = FontWeight.Medium,
+                                                        fontSize = 14.sp
+                                                    )
+                                                } else {
+                                                    Text(
+                                                        text = "G",
+                                                        fontFamily = SpaceGroteskFontFamily,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 16.sp,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Spacer(modifier = Modifier.width(10.dp))
+                                                    Text(
+                                                        text = if (googleSignInConfigured) {
+                                                            "Continue with Google"
+                                                        } else {
+                                                            "Set up Google Sign-In"
+                                                        },
+                                                        fontFamily = GeistFontFamily,
+                                                        fontWeight = FontWeight.Medium,
+                                                        fontSize = 14.sp
+                                                    )
+                                                }
+                                            }
+
+                                            if (!googleSignInInlineError.isNullOrBlank()) {
                                                 Text(
-                                                    text = "G",
-                                                    fontFamily = SpaceGroteskFontFamily,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 16.sp,
-                                                    color = MaterialTheme.colorScheme.primary
-                                                )
-                                                Spacer(modifier = Modifier.width(10.dp))
-                                                Text(
-                                                    text = if (googleSignInConfigured) {
-                                                        "Continue with Google"
-                                                    } else {
-                                                        "Set up Google Sign-In"
-                                                    },
+                                                    text = googleSignInInlineError.orEmpty(),
                                                     fontFamily = GeistFontFamily,
-                                                    fontWeight = FontWeight.Medium,
-                                                    fontSize = 14.sp
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 17.sp,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(top = 8.dp)
+                                                        .testTag("google_sign_in_inline_error")
                                                 )
                                             }
 
@@ -1138,4 +1211,10 @@ private fun DbSelectorTab(
             )
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

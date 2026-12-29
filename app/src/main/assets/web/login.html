@@ -607,7 +607,8 @@
         dbArianet: 'Arianet',
         rememberMe: 'Keep me signed in',
         orDivider: 'or',
-        googleNotConfigured: 'Google Sign-In is available once GOOGLE_WEB_CLIENT_ID is configured in the app.'
+        googleNotConfigured: 'Google Sign-In is available once GOOGLE_WEB_CLIENT_ID is configured in the app.',
+        googleLanHttpHint: 'Google Sign-In is blocked by Google OAuth on plain HTTP IP addresses ({origin}). Use username/password here, or open via localhost or HTTPS.'
       },
       fa: {
         brand: 'دفترچه لاگ',
@@ -645,7 +646,8 @@
         dbArianet: 'Arianet',
         rememberMe: 'مرا به خاطر بسپار',
         orDivider: 'یا',
-        googleNotConfigured: 'ورود با گوگل پس از تنظیم GOOGLE_WEB_CLIENT_ID در برنامه فعال می‌شود.'
+        googleNotConfigured: 'ورود با گوگل پس از تنظیم GOOGLE_WEB_CLIENT_ID در برنامه فعال می‌شود.',
+        googleLanHttpHint: 'گوگل ورود با OAuth را روی آدرس IP با HTTP ({origin}) مسدود می‌کند. اینجا با نام کاربری و رمز وارد شوید یا از localhost یا HTTPS استفاده کنید.'
       }
     };
 
@@ -735,13 +737,35 @@
       }
     }
 
+    function isUnsupportedGoogleHttpOrigin() {
+      const proto = window.location.protocol;
+      const host = (window.location.hostname || '').toLowerCase();
+      if (proto !== 'http:') return false;
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') return false;
+      return /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+    }
+
     function mountGoogleButton() {
       const section = document.getElementById('googleSection');
       const hint = document.getElementById('googleHint');
       const container = document.getElementById('googleBtnContainer');
+      const t = i18n[lang] || i18n.en;
       if (!googleSignInEnabled || !googleWebClientId) {
         if (section) section.style.display = 'none';
-        if (hint) hint.style.display = 'block';
+        if (hint) {
+          hint.setAttribute('data-i18n', 'googleNotConfigured');
+          hint.textContent = t.googleNotConfigured;
+          hint.style.display = 'block';
+        }
+        return;
+      }
+      if (isUnsupportedGoogleHttpOrigin()) {
+        if (section) section.style.display = 'none';
+        if (hint) {
+          hint.removeAttribute('data-i18n');
+          hint.textContent = t.googleLanHttpHint.replace('{origin}', window.location.origin);
+          hint.style.display = 'block';
+        }
         return;
       }
       if (hint) hint.style.display = 'none';
@@ -934,14 +958,14 @@
       lang = lang === 'en' ? 'fa' : 'en';
       localStorage.setItem('lb_lang', lang);
       applyPrefs();
-      if (googleSignInEnabled) mountGoogleButton();
+      mountGoogleButton();
     }
 
     function toggleTheme() {
       theme = theme === 'dark' ? 'light' : 'dark';
       localStorage.setItem('lb_theme', theme);
       applyPrefs();
-      if (googleSignInEnabled) mountGoogleButton();
+      mountGoogleButton();
     }
 
     function togglePassword() {
