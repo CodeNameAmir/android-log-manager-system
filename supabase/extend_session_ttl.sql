@@ -2,16 +2,56 @@
 -- Logbook (AALMS) — Idempotent Migration: 30-day Sliding Sessions + Google Login
 -- =============================================================================
 -- Safe to run on an existing Supabase / Arianet database without losing data.
+-- NOTE: If this is a brand-new database where `public.users` does not exist yet,
+--       run `supabase/schema.sql` instead (it already includes these updates).
 -- =============================================================================
 
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+
+DO $$
+BEGIN
+  IF to_regclass('public.users') IS NULL THEN
+    RAISE EXCEPTION 'Table public.users does not exist. Please run supabase/schema.sql first (it already includes 30-day sliding sessions and Google Sign-In).';
+  END IF;
+END;
+$$;
+
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email text;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email_verified boolean NOT NULL DEFAULT false;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email_verified_at timestamp with time zone;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS must_change_password boolean NOT NULL DEFAULT false;
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS google_sub text;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub
   ON public.users (google_sub)
   WHERE google_sub IS NOT NULL AND length(trim(google_sub)) > 0;
 
+CREATE TABLE IF NOT EXISTS public.lb_sessions (
+  token_hash text PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  expires_at timestamp with time zone NOT NULL DEFAULT (now() + interval '30 days'),
+  created_at timestamp with time zone NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_lb_sessions_user_id ON public.lb_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_lb_sessions_expires_at ON public.lb_sessions(expires_at);
+
+REVOKE ALL ON TABLE public.lb_sessions FROM PUBLIC, anon, authenticated;
+ALTER TABLE public.lb_sessions ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE public.lb_sessions
   ALTER COLUMN expires_at SET DEFAULT (now() + interval '30 days');
+
+CREATE OR REPLACE FUNCTION public._lb_sha256_hex(p_input text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+  SELECT encode(extensions.digest(convert_to(COALESCE(p_input, ''), 'UTF8'), 'sha256'), 'hex');
+$$;
 
 -- Issue a 256-bit CSPRNG session token with 30-day lifetime
 CREATE OR REPLACE FUNCTION public._lb_create_session(p_user_id uuid)
@@ -177,6 +217,7 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION public._lb_sha256_hex(text) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public._lb_create_session(uuid) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public._lb_require_session(text, boolean) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.lb_service_google_login(text, text, text) FROM PUBLIC, anon, authenticated;
