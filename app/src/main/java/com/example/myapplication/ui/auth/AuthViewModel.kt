@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.myapplication.data.DatabaseManager
+import com.example.myapplication.data.SessionStartupState
 import com.example.myapplication.data.UserLoginOutcome
 import com.example.myapplication.data.UserManager
 import com.example.myapplication.data.model.CloudAuthPolicy
@@ -66,6 +67,22 @@ class AuthViewModel(
 
     val loggedInUserId: StateFlow<String?> =
         userManager.loggedInUserId.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val sessionStartupState: StateFlow<SessionStartupState> =
+        userManager.sessionStartupState.stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            SessionStartupState.Loading
+        )
+
+    val rememberMe: StateFlow<Boolean> =
+        userManager.rememberMe.stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    val lastIdentifiers: StateFlow<Map<String, String>> =
+        userManager.lastIdentifiers.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    val googleWebClientIdOverride: StateFlow<String> =
+        userManager.googleWebClientIdOverride.stateIn(viewModelScope, SharingStarted.Eagerly, "")
 
     val databaseMode: StateFlow<DatabaseMode> =
         userManager.databaseMode.stateIn(viewModelScope, SharingStarted.Eagerly, DatabaseMode.LOCAL)
@@ -189,6 +206,22 @@ class AuthViewModel(
         }
     }
 
+    fun saveGoogleWebClientId(
+        clientId: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch {
+            val (ok, err) = userManager.saveGoogleWebClientIdOverride(clientId)
+            onResult(ok, err)
+        }
+    }
+
+    fun setRememberMe(enabled: Boolean) {
+        viewModelScope.launch {
+            userManager.setRememberMe(enabled)
+        }
+    }
+
     fun navigateToSignIn(prefillIdentifier: String? = null, keepMessages: Boolean = false) {
         if (!keepMessages) clearMessages()
         clearPendingAutoLogin()
@@ -247,7 +280,12 @@ class AuthViewModel(
         _emailNotVerifiedBanner.value = false
     }
 
-    fun login(username: String, passwordPlain: String, onSuccess: () -> Unit) {
+    fun login(
+        username: String,
+        passwordPlain: String,
+        onSuccess: () -> Unit,
+        rememberMe: Boolean = this.rememberMe.value
+    ) {
         viewModelScope.launch {
             _loading.value = true
             clearMessages()
@@ -256,7 +294,7 @@ class AuthViewModel(
                     _error.value = "No internet connection. Cannot reach ${cloudProvider.value.shortLabel} server."
                     return@launch
                 }
-                when (val outcome = userManager.loginWithResult(username.trim(), passwordPlain)) {
+                when (val outcome = userManager.loginWithResult(username.trim(), passwordPlain, rememberMe)) {
                     is UserLoginOutcome.Success -> {
                         clearPendingAutoLogin()
                         _authStep.value = AuthScreenStep.SIGN_IN
@@ -280,6 +318,40 @@ class AuthViewModel(
                 _loading.value = false
             }
         }
+    }
+
+    fun loginWithGoogle(
+        idToken: String,
+        rememberMe: Boolean = this.rememberMe.value,
+        onSuccess: () -> Unit
+    ) {
+        viewModelScope.launch {
+            _loading.value = true
+            clearMessages()
+            try {
+                when (val outcome = userManager.loginWithGoogle(idToken, rememberMe)) {
+                    is UserLoginOutcome.Success -> {
+                        clearPendingAutoLogin()
+                        _authStep.value = AuthScreenStep.SIGN_IN
+                        onSuccess()
+                    }
+                    is UserLoginOutcome.EmailNotVerified -> {
+                        _error.value = outcome.message
+                    }
+                    is UserLoginOutcome.Failure -> {
+                        _error.value = outcome.message
+                    }
+                }
+            } catch (e: Exception) {
+                _error.value = "Error: ${e.localizedMessage ?: "Google sign-in failed"}"
+            } finally {
+                _loading.value = false
+            }
+        }
+    }
+
+    fun showAuthError(message: String) {
+        _error.value = message
     }
 
     fun register(username: String, passwordPlain: String, onRegistered: () -> Unit) {

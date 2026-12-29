@@ -66,8 +66,10 @@ android {
 
         val arianetUrl = resolvePublicConfig("ARIANET_URL")
         val arianetAnonKey = resolvePublicConfig("ARIANET_ANON_KEY", "ARIANET_KEY")
+        val googleWebClientId = resolvePublicConfig("GOOGLE_WEB_CLIENT_ID")
         buildConfigField("String", "ARIANET_URL", "\"${escapeBuildConfigString(arianetUrl)}\"")
         buildConfigField("String", "ARIANET_ANON_KEY", "\"${escapeBuildConfigString(arianetAnonKey)}\"")
+        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"${escapeBuildConfigString(googleWebClientId)}\"")
     }
 
     val keystorePropertiesFile = rootProject.file("keystore.properties")
@@ -177,6 +179,7 @@ secrets {
     ignoreList.add("ARIANET_URL")
     ignoreList.add("ARIANET_ANON_KEY")
     ignoreList.add("ARIANET_KEY")
+    ignoreList.add("GOOGLE_WEB_CLIENT_ID")
 }
 
 dependencies {
@@ -220,6 +223,11 @@ dependencies {
 
     // BCrypt
     implementation(libs.jbcrypt)
+
+    // Credential Manager & Sign in with Google
+    implementation(libs.androidx.credentials)
+    implementation(libs.androidx.credentials.play.services.auth)
+    implementation(libs.google.identity.googleid)
 
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))

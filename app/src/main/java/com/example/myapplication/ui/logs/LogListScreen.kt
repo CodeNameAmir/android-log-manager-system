@@ -127,6 +127,7 @@ fun LogListScreen(
     var showBulkCategoryDialog by remember { mutableStateOf(false) }
     var showBulkTagDialog by remember { mutableStateOf(false) }
     var showBulkDeleteDialog by remember { mutableStateOf(false) }
+    var showLogoutConfirmDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(databaseMode) {
         if (databaseMode == DatabaseMode.SUPABASE) {
@@ -222,7 +223,18 @@ fun LogListScreen(
                     }
                 }
             },
-            onLogout = { viewModel.logout() }
+            onLogout = { showLogoutConfirmDialog = true }
+        )
+    }
+
+    if (showLogoutConfirmDialog) {
+        LogoutConfirmDialog(
+            username = currentUsername,
+            onDismiss = { showLogoutConfirmDialog = false },
+            onConfirm = {
+                showLogoutConfirmDialog = false
+                viewModel.logout()
+            }
         )
     }
 

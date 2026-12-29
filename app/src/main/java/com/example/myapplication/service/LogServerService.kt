@@ -112,7 +112,9 @@ data class WebSession(
     val localUserId: String? = null,
     val supabaseUserId: String? = null,
     val isApiToken: Boolean = false,
-    val cloudProvider: String = CloudProvider.SUPABASE.name
+    val cloudProvider: String = CloudProvider.SUPABASE.name,
+    val rememberMe: Boolean = true,
+    val issuedAtMs: Long = System.currentTimeMillis()
 )
 
 @Serializable
@@ -327,7 +329,9 @@ data class ConfigResponse(
     val cloud_provider_label: String = CloudProvider.SUPABASE.label,
     val public_signup_enabled: Boolean = true,
     val supabase_configured: Boolean = false,
-    val arianet_configured: Boolean = false
+    val arianet_configured: Boolean = false,
+    val google_sign_in_enabled: Boolean = false,
+    val google_web_client_id: String = ""
 )
 
 @Serializable
@@ -457,7 +461,7 @@ class LogServerService : Service() {
         private const val DASHBOARD_CSP =
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         private const val LOGIN_CSP =
-            "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; frame-src https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://lh3.googleusercontent.com; frame-src https://challenges.cloudflare.com https://accounts.google.com; connect-src 'self' https://challenges.cloudflare.com https://accounts.google.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
         private fun logDebugError(message: String, error: Throwable) {
             if (BuildConfig.DEBUG) {
@@ -743,7 +747,12 @@ class LogServerService : Service() {
                         })
                     }
                     install(SSE)
-                    installWebServerSessions()
+                    installWebServerSessions(
+                        sessionStorage = PersistentSessionStorage(
+                            baseDir = java.io.File(filesDir, "web_sessions"),
+                            tokenCipher = com.example.myapplication.util.AndroidKeystoreTokenCipher
+                        )
+                    )
                     installWebServerAuthInterceptor { rawToken ->
                         val matched = logApp.userManager.authenticateLocalApiToken(rawToken)
                         matched?.let {
@@ -879,6 +888,7 @@ class LogServerService : Service() {
                                 } catch (_: Exception) {
                                     SupabaseManager.getActiveProvider()
                                 }
+                                val googleClientId = SupabaseManager.getGoogleWebClientId()
                                 call.respond(
                                     ConfigResponse(
                                         postgres_connected = SupabaseManager.isConfigured(activeProvider),
@@ -886,7 +896,9 @@ class LogServerService : Service() {
                                         cloud_provider_label = activeProvider.label,
                                         public_signup_enabled = activeProvider.publicSignupEnabled,
                                         supabase_configured = SupabaseManager.isConfigured(CloudProvider.SUPABASE),
-                                        arianet_configured = SupabaseManager.isConfigured(CloudProvider.ARIANET)
+                                        arianet_configured = SupabaseManager.isConfigured(CloudProvider.ARIANET),
+                                        google_sign_in_enabled = SupabaseManager.isGoogleSignInConfigured(),
+                                        google_web_client_id = if (SupabaseManager.isGoogleSignInConfigured()) googleClientId else ""
                                     )
                                 )
                             }
@@ -906,6 +918,7 @@ class LogServerService : Service() {
                                     val password = params["password"] ?: ""
                                     val requestedDbType = params["db_type"]?.trim()?.lowercase()
                                     val requestedProvider = params["cloud_provider"]?.trim()
+                                    val rememberMe = params["remember_me"]?.lowercase() !in setOf("false", "0", "no")
                                     if (username.isBlank() || password.isBlank()) {
                                         call.respond(HttpStatusCode.BadRequest, ErrorResponse("Username and password are required"))
                                         return@post
@@ -953,8 +966,6 @@ class LogServerService : Service() {
                                         )) {
                                             is SupabaseLoginResult.Success -> {
                                                 val remoteUser = result.user
-                                                // Keep cloud web sessions strictly isolated per provider
-                                                // from the Android app singleton and from Local SQLite accounts.
                                                 loginRateLimiter.reset(clientKey)
                                                 call.sessions.set(
                                                     WebSession(
@@ -964,7 +975,9 @@ class LogServerService : Service() {
                                                         supabaseToken = result.sessionToken,
                                                         localUserId = null,
                                                         supabaseUserId = remoteUser.id,
-                                                        cloudProvider = activeProvider.name
+                                                        cloudProvider = activeProvider.name,
+                                                        rememberMe = rememberMe,
+                                                        issuedAtMs = System.currentTimeMillis()
                                                     )
                                                 )
                                                 call.respond(SuccessResponse(true))
@@ -985,7 +998,9 @@ class LogServerService : Service() {
                                                 userId = localUser.id,
                                                 databaseMode = DatabaseMode.LOCAL.name,
                                                 username = localUser.username,
-                                                localUserId = localUser.id
+                                                localUserId = localUser.id,
+                                                rememberMe = rememberMe,
+                                                issuedAtMs = System.currentTimeMillis()
                                             )
                                         )
                                         call.respond(SuccessResponse(true))
@@ -995,6 +1010,121 @@ class LogServerService : Service() {
                                 } catch (e: Exception) {
                                     logDebugError("Web login error", e)
                                     call.respond(HttpStatusCode.InternalServerError, ErrorResponse("Login failed. Please try again."))
+                                }
+                            }
+
+                            post("/login/google") {
+                                try {
+                                    val clientKey = call.request.origin.remoteHost.ifBlank { "unknown" }
+                                    if (!loginRateLimiter.tryAcquire(clientKey)) {
+                                        call.respond(
+                                            HttpStatusCode.TooManyRequests,
+                                            ErrorResponse("Too many login attempts. Please wait a minute and try again.")
+                                        )
+                                        return@post
+                                    }
+                                    if (!SupabaseManager.isGoogleSignInConfigured()) {
+                                        call.respond(
+                                            HttpStatusCode.BadRequest,
+                                            ErrorResponse("Google Sign-In is not configured. Set GOOGLE_WEB_CLIENT_ID first.")
+                                        )
+                                        return@post
+                                    }
+                                    val params = call.receive<Map<String, String>>()
+                                    val idToken = params["id_token"]?.trim().orEmpty()
+                                    val requestedDbType = params["db_type"]?.trim()?.lowercase()
+                                    val requestedProvider = params["cloud_provider"]?.trim()
+                                    val rememberMe = params["remember_me"]?.lowercase() !in setOf("false", "0", "no")
+                                    if (idToken.isBlank()) {
+                                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("Missing Google ID token."))
+                                        return@post
+                                    }
+
+                                    val appMode = when (requestedDbType) {
+                                        "postgres", "supabase", "cloud" -> DatabaseMode.SUPABASE
+                                        "local", "sqlite" -> DatabaseMode.LOCAL
+                                        else -> try {
+                                            repository.userManager.databaseMode.first()
+                                        } catch (_: Exception) {
+                                            DatabaseMode.LOCAL
+                                        }
+                                    }
+
+                                    if (appMode == DatabaseMode.SUPABASE) {
+                                        val activeProvider = if (!requestedProvider.isNullOrBlank()) {
+                                            CloudProvider.fromKey(requestedProvider)
+                                        } else {
+                                            try {
+                                                repository.userManager.cloudProvider.first()
+                                            } catch (_: Exception) {
+                                                SupabaseManager.getActiveProvider()
+                                            }
+                                        }
+                                        if (!SupabaseManager.isConfigured(activeProvider)) {
+                                            call.respond(
+                                                HttpStatusCode.BadRequest,
+                                                ErrorResponse("${activeProvider.label} is not configured in this build.")
+                                            )
+                                            return@post
+                                        }
+                                        if (!repository.userManager.isInternetAvailable()) {
+                                            call.respond(
+                                                HttpStatusCode.ServiceUnavailable,
+                                                ErrorResponse("No internet connection. Cannot reach ${activeProvider.shortLabel} server.")
+                                            )
+                                            return@post
+                                        }
+                                        when (val result = repository.supabaseLogService.loginWithGoogle(
+                                            idToken = idToken,
+                                            persistToClientSession = false,
+                                            provider = activeProvider
+                                        )) {
+                                            is SupabaseLoginResult.Success -> {
+                                                val remoteUser = result.user
+                                                loginRateLimiter.reset(clientKey)
+                                                call.sessions.set(
+                                                    WebSession(
+                                                        userId = remoteUser.id,
+                                                        databaseMode = DatabaseMode.SUPABASE.name,
+                                                        username = remoteUser.username,
+                                                        supabaseToken = result.sessionToken,
+                                                        localUserId = null,
+                                                        supabaseUserId = remoteUser.id,
+                                                        cloudProvider = activeProvider.name,
+                                                        rememberMe = rememberMe,
+                                                        issuedAtMs = System.currentTimeMillis()
+                                                    )
+                                                )
+                                                call.respond(SuccessResponse(true))
+                                            }
+                                            is SupabaseLoginResult.Failure -> {
+                                                call.respond(HttpStatusCode.Unauthorized, ErrorResponse(result.message))
+                                            }
+                                        }
+                                        return@post
+                                    }
+
+                                    val localUserOutcome = repository.userManager.loginOrCreateLocalGoogleUser(idToken)
+                                    if (localUserOutcome != null) {
+                                        seedLocalDefaultsIfEmpty(localUserOutcome.id)
+                                        loginRateLimiter.reset(clientKey)
+                                        call.sessions.set(
+                                            WebSession(
+                                                userId = localUserOutcome.id,
+                                                databaseMode = DatabaseMode.LOCAL.name,
+                                                username = localUserOutcome.username,
+                                                localUserId = localUserOutcome.id,
+                                                rememberMe = rememberMe,
+                                                issuedAtMs = System.currentTimeMillis()
+                                            )
+                                        )
+                                        call.respond(SuccessResponse(true))
+                                    } else {
+                                        call.respond(HttpStatusCode.Unauthorized, ErrorResponse("Google sign-in could not be verified."))
+                                    }
+                                } catch (e: Exception) {
+                                    logDebugError("Web Google login error", e)
+                                    call.respond(HttpStatusCode.InternalServerError, ErrorResponse("Google login failed. Please try again."))
                                 }
                             }
 

@@ -1969,7 +1969,7 @@
       </div>
       <p id="confirmMessage" style="font-size:0.88rem;color:var(--text-muted);line-height:1.55"></p>
       <div class="modal-foot">
-        <button class="btn" type="button" onclick="resolveConfirm(false)">Cancel</button>
+        <button class="btn" id="confirmCancelBtn" type="button" onclick="resolveConfirm(false)">Cancel</button>
         <button class="btn btn-danger" id="confirmOkBtn" type="button" onclick="resolveConfirm(true)">Delete</button>
       </div>
     </div>
@@ -2031,7 +2031,9 @@
         kbNewLog: 'Create new log', kbSaveLog: 'Save log in create/edit form', kbTogglePinnedFilter: 'Toggle pinned filter',
         kbRefresh: 'Refresh logs', kbTabTrap: 'Move between controls (trapped in open modal)',
         kbEscape: 'Close modal, clear search, or clear selection', kbHelp: 'Open keyboard shortcuts guide',
-        kbBtnTitle: 'Keyboard shortcuts (?)'
+        kbBtnTitle: 'Keyboard shortcuts (?)',
+        cancel: 'Cancel', logoutConfirmTitle: 'Sign Out',
+        logoutConfirmMsg: 'Are you sure you want to sign out of your account?'
       },
       fa: {
         brand: 'دفترچه لاگ', workspace: 'فضای کاری', allLogs: 'همه لاگ‌ها', pinned: 'پین‌شده‌ها', statistics: 'آمار',
@@ -2056,7 +2058,9 @@
         kbNewLog: 'ثبت لاگ جدید', kbSaveLog: 'ذخیره لاگ در فرم ویرایش', kbTogglePinnedFilter: 'روشن/خاموش کردن فیلتر پین‌شده‌ها',
         kbRefresh: 'بروزرسانی لاگ‌ها', kbTabTrap: 'جابه‌جایی بین کنترل‌ها (قفل‌شده داخل مودال باز)',
         kbEscape: 'بستن مودال، پاک‌کردن جستجو یا لغو انتخاب', kbHelp: 'باز کردن راهنمای میان‌برها',
-        kbBtnTitle: 'راهنمای میان‌برهای کیبورد (?)'
+        kbBtnTitle: 'راهنمای میان‌برهای کیبورد (?)',
+        cancel: 'انصراف', logoutConfirmTitle: 'خروج از حساب',
+        logoutConfirmMsg: 'آیا مطمئن هستید که می‌خواهید از حساب کاربری خود خارج شوید؟'
       }
     };
     const TOAST_FA = {
@@ -3797,6 +3801,13 @@
       }
     }
     async function logout() {
+      const ok = await appConfirm(
+        t('logoutConfirmTitle'),
+        t('logoutConfirmMsg'),
+        t('signOut'),
+        t('cancel')
+      );
+      if (!ok) return;
       clearWorkspaceCaches();
       await api('/api/logout', { method: 'POST' });
       window.location.href = '/login';
@@ -3804,11 +3815,15 @@
 
     /* In-app Confirm Dialog */
     let confirmResolver = null;
-    function appConfirm(title, message) {
+    function appConfirm(title, message, okLabel = 'Delete', cancelLabel = 'Cancel') {
       return new Promise(resolve => {
         confirmResolver = resolve;
         document.getElementById('confirmTitle').textContent = title;
         document.getElementById('confirmMessage').textContent = message;
+        const okBtn = document.getElementById('confirmOkBtn');
+        const cancelBtn = document.getElementById('confirmCancelBtn');
+        if (okBtn) okBtn.textContent = okLabel;
+        if (cancelBtn) cancelBtn.textContent = cancelLabel;
         openModal('confirmModal');
       });
     }

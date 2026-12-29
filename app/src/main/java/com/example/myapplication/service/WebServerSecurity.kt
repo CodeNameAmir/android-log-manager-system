@@ -15,6 +15,7 @@ import io.ktor.server.request.path
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondRedirect
 import io.ktor.server.routing.Routing
+import io.ktor.server.sessions.SessionStorage
 import io.ktor.server.sessions.SessionStorageMemory
 import io.ktor.server.sessions.Sessions
 import io.ktor.server.sessions.cookie
@@ -25,7 +26,8 @@ import java.net.URI
 import java.security.SecureRandom
 
 const val WEB_SESSION_COOKIE_NAME = "WEB_SESSION"
-const val WEB_SESSION_MAX_AGE_SECONDS = 3600L * 24 * 7
+const val WEB_SESSION_MAX_AGE_SECONDS = 3600L * 24 * 30
+const val WEB_SESSION_SHORT_MAX_AGE_SECONDS = 3600L * 12
 const val WEB_SESSION_ID_BYTES = 32
 
 val ResolvedWebSessionKey = AttributeKey<WebSession>("ResolvedWebSession")
@@ -191,7 +193,7 @@ fun isLocalSignupAllowed(username: String): Pair<Boolean, String?> {
  * No session fields or Supabase tokens are ever serialized into the client cookie.
  */
 fun Application.installWebServerSessions(
-    sessionStorage: SessionStorageMemory = SessionStorageMemory(),
+    sessionStorage: SessionStorage = SessionStorageMemory(),
     sessionIdGenerator: () -> String = { generateOpaqueSessionId() }
 ) {
     install(Sessions) {
@@ -231,6 +233,7 @@ internal fun Application.installWebServerAuthInterceptor(
         }
 
         val isAuthPath = path == "/api/login" ||
+            path == "/api/login/google" ||
             path == "/api/signup" ||
             path == "/api/config" ||
             path == "/api/health" ||
@@ -239,6 +242,14 @@ internal fun Application.installWebServerAuthInterceptor(
             path.startsWith("/static/")
 
         var session = call.sessions.get<WebSession>()
+
+        if (session != null && !session.rememberMe && !session.isApiToken) {
+            val ageMs = System.currentTimeMillis() - session.issuedAtMs
+            if (ageMs > WEB_SESSION_SHORT_MAX_AGE_SECONDS * 1000L) {
+                call.sessions.clear(WEB_SESSION_COOKIE_NAME)
+                session = null
+            }
+        }
 
         if (session == null && path.startsWith("/api") && !isAuthPath) {
             val authHeader = call.request.header(HttpHeaders.Authorization)

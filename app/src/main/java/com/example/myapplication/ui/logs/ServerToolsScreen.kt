@@ -89,6 +89,7 @@ fun ServerToolsScreen(
     var showAdminUsersDialog by remember { mutableStateOf(false) }
     var showPrivacyDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
+    var showLogoutConfirmDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(toastState?.id) {
         if (toastState != null) {
@@ -224,6 +225,17 @@ fun ServerToolsScreen(
             },
             onLogout = {
                 showChangePasswordDialog = false
+                showLogoutConfirmDialog = true
+            }
+        )
+    }
+
+    if (showLogoutConfirmDialog) {
+        LogoutConfirmDialog(
+            username = currentUsername,
+            onDismiss = { showLogoutConfirmDialog = false },
+            onConfirm = {
+                showLogoutConfirmDialog = false
                 viewModel.logout()
             }
         )
@@ -963,7 +975,7 @@ fun ServerToolsScreen(
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
                             Surface(
-                                onClick = { viewModel.logout() },
+                                onClick = { showLogoutConfirmDialog = true },
                                 color = Color.Transparent,
                                 modifier = Modifier
                                     .fillMaxWidth()

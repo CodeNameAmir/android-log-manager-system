@@ -27,6 +27,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.myapplication.data.SessionStartupState
 import com.example.myapplication.service.LogServerService
 import com.example.myapplication.service.LogServerTileService
 import com.example.myapplication.ui.auth.AuthViewModel
@@ -119,8 +120,20 @@ fun LogManagerApp(
     onConsumedTileNav: () -> Unit = {}
 ) {
     val navController = rememberNavController()
-    val userId by authViewModel.loggedInUserId.collectAsState()
+    val startupState by authViewModel.sessionStartupState.collectAsState()
     val loading by authViewModel.loading.collectAsState()
+
+    val readyState = startupState as? SessionStartupState.Ready
+    if (readyState == null) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+        }
+        return
+    }
+    val userId = readyState.userId
 
     LaunchedEffect(userId) {
         if (userId == null) {

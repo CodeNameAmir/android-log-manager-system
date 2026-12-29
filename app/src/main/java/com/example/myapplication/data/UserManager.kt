@@ -23,6 +23,8 @@ import com.example.myapplication.data.supabase.SupabaseSignupResult
 import com.example.myapplication.data.supabase.SupabaseVerifyEmailResult
 import com.example.myapplication.util.AndroidKeystoreTokenCipher
 import com.example.myapplication.util.FileUtils
+import com.example.myapplication.util.GoogleIdTokenVerifier
+import com.example.myapplication.util.GoogleTokenVerificationResult
 import com.example.myapplication.util.NetworkUtils
 import com.example.myapplication.util.PasswordUtils
 import com.example.myapplication.util.TokenCipher
@@ -47,6 +49,11 @@ sealed class UserLoginOutcome {
     data object Success : UserLoginOutcome()
     data class EmailNotVerified(val message: String, val prefillEmail: String?) : UserLoginOutcome()
     data class Failure(val message: String) : UserLoginOutcome()
+}
+
+sealed interface SessionStartupState {
+    data object Loading : SessionStartupState
+    data class Ready(val userId: String?) : SessionStartupState
 }
 
 @Serializable
@@ -90,7 +97,20 @@ class UserManager(
     private val SERVER_PORT_KEY = intPreferencesKey("server_port")
     private val ACCENT_KEY = stringPreferencesKey("obsidian_accent")
     private val LOCAL_API_TOKENS_KEY = stringPreferencesKey("local_api_tokens")
+    private val REMEMBER_ME_KEY = booleanPreferencesKey("remember_me")
+    private val EPHEMERAL_SESSION_KEY = booleanPreferencesKey("ephemeral_session")
+    private val LAST_LOCAL_IDENTIFIER_KEY = stringPreferencesKey("last_local_identifier")
+    private val LAST_SUPABASE_IDENTIFIER_KEY = stringPreferencesKey("last_supabase_identifier")
+    private val LAST_ARIANET_IDENTIFIER_KEY = stringPreferencesKey("last_arianet_identifier")
+    private val GOOGLE_WEB_CLIENT_ID_OVERRIDE_KEY = stringPreferencesKey("google_web_client_id_override")
+    private val GOOGLE_LOCAL_LINKS_KEY = stringPreferencesKey("google_local_links_json")
     private val tokenJson = Json { ignoreUnknownKeys = true }
+
+    @Volatile
+    private var ephemeralSessionActiveInProcess: Boolean = false
+
+    @Volatile
+    private var startupEphemeralCheckDone: Boolean = false
 
     private val tokenVault = CloudProfileTokenVault(
         backingStore = object : ProviderTokenBackingStore {
@@ -226,6 +246,41 @@ class UserManager(
             }
         }
 
+    val rememberMe: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[REMEMBER_ME_KEY] ?: true
+    }
+
+    val googleWebClientIdOverride: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[GOOGLE_WEB_CLIENT_ID_OVERRIDE_KEY].orEmpty()
+    }
+
+    val lastIdentifiers: Flow<Map<String, String>> = context.dataStore.data.map { prefs ->
+        mapOf(
+            "LOCAL" to prefs[LAST_LOCAL_IDENTIFIER_KEY].orEmpty(),
+            CloudProvider.SUPABASE.name to prefs[LAST_SUPABASE_IDENTIFIER_KEY].orEmpty(),
+            CloudProvider.ARIANET.name to prefs[LAST_ARIANET_IDENTIFIER_KEY].orEmpty()
+        )
+    }
+
+    suspend fun setRememberMe(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[REMEMBER_ME_KEY] = enabled
+        }
+    }
+
+    suspend fun saveGoogleWebClientIdOverride(clientId: String): Pair<Boolean, String?> {
+        val clean = clientId.trim()
+        if (clean.isNotBlank() && !clean.endsWith(".apps.googleusercontent.com", ignoreCase = true)) {
+            return false to "Google Web Client ID must end with .apps.googleusercontent.com"
+        }
+        context.dataStore.edit { prefs ->
+            if (clean.isBlank()) prefs.remove(GOOGLE_WEB_CLIENT_ID_OVERRIDE_KEY)
+            else prefs[GOOGLE_WEB_CLIENT_ID_OVERRIDE_KEY] = clean
+        }
+        SupabaseManager.updateGoogleWebClientIdOverride(clean)
+        return true to null
+    }
+
     suspend fun syncCloudConfigToManager() {
         val prefs = context.dataStore.data.first()
         val activeProvider = parseProvider(prefs[CLOUD_PROVIDER_KEY])
@@ -236,6 +291,9 @@ class UserManager(
                 anonKey = prefs[anonKeyOverrideKeyFor(provider)].orEmpty()
             )
         }
+        SupabaseManager.updateGoogleWebClientIdOverride(
+            prefs[GOOGLE_WEB_CLIENT_ID_OVERRIDE_KEY].orEmpty()
+        )
         SupabaseManager.setActiveProvider(activeProvider)
         supabaseLogService.setActiveProvider(activeProvider)
     }
@@ -339,6 +397,10 @@ class UserManager(
             }
             DatabaseMode.LOCAL -> prefs[LOCAL_USER_ID_KEY]
         }
+    }
+
+    val sessionStartupState: Flow<SessionStartupState> = loggedInUserId.map { id ->
+        SessionStartupState.Ready(id)
     }
 
     val currentUsername: Flow<String?> = context.dataStore.data.map { prefs ->
@@ -490,6 +552,17 @@ class UserManager(
 
     suspend fun validateSessionOnStartup() {
         syncCloudConfigToManager()
+        if (!startupEphemeralCheckDone) {
+            startupEphemeralCheckDone = true
+            val prefs = context.dataStore.data.first()
+            if (prefs[EPHEMERAL_SESSION_KEY] == true && !ephemeralSessionActiveInProcess) {
+                context.dataStore.edit { editPrefs ->
+                    editPrefs.remove(EPHEMERAL_SESSION_KEY)
+                }
+                logout()
+                return
+            }
+        }
         val userId = loggedInUserId.first()
         if (userId.isNullOrBlank()) return
         if (databaseMode.first() != DatabaseMode.SUPABASE) return
@@ -546,15 +619,23 @@ class UserManager(
         }
     }
 
-    suspend fun login(username: String, passwordPlain: String): Pair<Boolean, String?> {
-        return when (val outcome = loginWithResult(username, passwordPlain)) {
+    suspend fun login(
+        username: String,
+        passwordPlain: String,
+        rememberMe: Boolean = true
+    ): Pair<Boolean, String?> {
+        return when (val outcome = loginWithResult(username, passwordPlain, rememberMe)) {
             is UserLoginOutcome.Success -> Pair(true, null)
             is UserLoginOutcome.EmailNotVerified -> Pair(false, outcome.message)
             is UserLoginOutcome.Failure -> Pair(false, outcome.message)
         }
     }
 
-    suspend fun loginWithResult(username: String, passwordPlain: String): UserLoginOutcome {
+    suspend fun loginWithResult(
+        username: String,
+        passwordPlain: String,
+        rememberMe: Boolean = true
+    ): UserLoginOutcome {
         return try {
             val cleanUsername = username.trim()
             if (cleanUsername.isBlank() || passwordPlain.isBlank()) {
@@ -573,16 +654,18 @@ class UserManager(
                 return when (val result = supabaseLogService.login(cleanUsername, passwordPlain, provider = provider)) {
                     is SupabaseLoginResult.Success -> {
                         val remoteUser = result.user
-                        // Do not mirror cloud users into the local Room users table.
                         supabaseLogService.setActiveProvider(provider)
                         supabaseLogService.setSessionToken(result.sessionToken)
+                        ephemeralSessionActiveInProcess = !rememberMe
                         saveSession(
                             userId = remoteUser.id,
                             username = remoteUser.username,
                             mustChangePassword = remoteUser.mustChangePassword,
                             supabaseToken = result.sessionToken,
                             mode = DatabaseMode.SUPABASE,
-                            cloudProvider = provider
+                            cloudProvider = provider,
+                            rememberMe = rememberMe,
+                            lastIdentifier = cleanUsername
                         )
                         UserLoginOutcome.Success
                     }
@@ -603,11 +686,14 @@ class UserManager(
 
             if (user != null && PasswordUtils.checkPassword(passwordPlain, user.passwordHash)) {
                 seedLocalDefaultsIfEmpty(user.id)
+                ephemeralSessionActiveInProcess = !rememberMe
                 saveSession(
                     userId = user.id,
                     username = user.username,
                     mustChangePassword = user.mustChangePassword,
-                    mode = DatabaseMode.LOCAL
+                    mode = DatabaseMode.LOCAL,
+                    rememberMe = rememberMe,
+                    lastIdentifier = cleanUsername
                 )
                 UserLoginOutcome.Success
             } else {
@@ -616,6 +702,122 @@ class UserManager(
         } catch (e: Exception) {
             android.util.Log.e("UserManager", "Login failed", e)
             UserLoginOutcome.Failure(e.localizedMessage ?: "Login failed")
+        }
+    }
+
+    private suspend fun readGoogleLocalLinks(): Map<String, String> {
+        val raw = context.dataStore.data.first()[GOOGLE_LOCAL_LINKS_KEY] ?: return emptyMap()
+        return try {
+            tokenJson.decodeFromString<Map<String, String>>(raw)
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private suspend fun saveGoogleLocalLink(googleSub: String, userId: String) {
+        context.dataStore.edit { prefs ->
+            val current = try {
+                prefs[GOOGLE_LOCAL_LINKS_KEY]?.let { tokenJson.decodeFromString<Map<String, String>>(it) } ?: emptyMap()
+            } catch (_: Exception) {
+                emptyMap()
+            }
+            prefs[GOOGLE_LOCAL_LINKS_KEY] = tokenJson.encodeToString(current + (googleSub to userId))
+        }
+    }
+
+    /**
+     * Verifies a Google ID token via Google's tokeninfo endpoint and returns or creates a bound Local user.
+     * Uses an unguessable CSPRNG password hash so password-based login cannot impersonate a Google account.
+     */
+    suspend fun loginOrCreateLocalGoogleUser(idToken: String): User? {
+        syncCloudConfigToManager()
+        val clientId = SupabaseManager.getGoogleWebClientId()
+        if (clientId.isBlank() || !isInternetAvailable()) return null
+        val verified = when (val res = GoogleIdTokenVerifier.verify(idToken, clientId)) {
+            is GoogleTokenVerificationResult.Verified -> res.profile
+            is GoogleTokenVerificationResult.Failed -> return null
+        }
+
+        val links = readGoogleLocalLinks()
+        val existingId = links[verified.sub]
+        if (!existingId.isNullOrBlank()) {
+            logDao.getLocalUserById(existingId)?.let { return it }
+        }
+
+        val baseUsername = GoogleIdTokenVerifier.deriveSafeLocalUsername(verified.email, verified.displayName)
+        var candidate = baseUsername
+        var suffix = 0
+        while (logDao.getLocalUserByUsernameIgnoreCase(candidate) != null) {
+            suffix += 1
+            candidate = "${baseUsername.take(40)}_$suffix"
+        }
+        val randomBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val randomSecret = randomBytes.joinToString("") { "%02x".format(it) }
+        val created = logDao.createLocalUserHandlingLegacyMirror(
+            username = candidate,
+            passwordHash = PasswordUtils.hashPassword(randomSecret),
+            mustChangePassword = false
+        ) ?: return null
+        saveGoogleLocalLink(verified.sub, created.id)
+        seedLocalDefaultsIfEmpty(created.id)
+        return created
+    }
+
+    suspend fun loginWithGoogle(
+        idToken: String,
+        rememberMe: Boolean = true
+    ): UserLoginOutcome {
+        return try {
+            syncCloudConfigToManager()
+            if (!SupabaseManager.isGoogleSignInConfigured()) {
+                return UserLoginOutcome.Failure("Google Sign-In is not configured. Set GOOGLE_WEB_CLIENT_ID first.")
+            }
+            if (!isInternetAvailable()) {
+                return UserLoginOutcome.Failure("No internet connection. Google Sign-In requires network access.")
+            }
+            val mode = databaseMode.first()
+            if (mode == DatabaseMode.SUPABASE) {
+                val provider = cloudProvider.first()
+                if (!SupabaseManager.isConfigured(provider)) {
+                    return UserLoginOutcome.Failure("${provider.label} is not configured.")
+                }
+                return when (val result = supabaseLogService.loginWithGoogle(idToken, provider = provider)) {
+                    is SupabaseLoginResult.Success -> {
+                        val remoteUser = result.user
+                        supabaseLogService.setActiveProvider(provider)
+                        supabaseLogService.setSessionToken(result.sessionToken)
+                        ephemeralSessionActiveInProcess = !rememberMe
+                        saveSession(
+                            userId = remoteUser.id,
+                            username = remoteUser.username,
+                            mustChangePassword = remoteUser.mustChangePassword,
+                            supabaseToken = result.sessionToken,
+                            mode = DatabaseMode.SUPABASE,
+                            cloudProvider = provider,
+                            rememberMe = rememberMe,
+                            lastIdentifier = remoteUser.username
+                        )
+                        UserLoginOutcome.Success
+                    }
+                    is SupabaseLoginResult.Failure -> UserLoginOutcome.Failure(result.message)
+                }
+            }
+
+            val localUser = loginOrCreateLocalGoogleUser(idToken)
+                ?: return UserLoginOutcome.Failure("Google account could not be verified.")
+            ephemeralSessionActiveInProcess = !rememberMe
+            saveSession(
+                userId = localUser.id,
+                username = localUser.username,
+                mustChangePassword = false,
+                mode = DatabaseMode.LOCAL,
+                rememberMe = rememberMe,
+                lastIdentifier = localUser.username
+            )
+            UserLoginOutcome.Success
+        } catch (e: Exception) {
+            android.util.Log.e("UserManager", "Google login failed", e)
+            UserLoginOutcome.Failure(e.localizedMessage ?: "Google sign-in failed.")
         }
     }
 
@@ -865,17 +1067,29 @@ class UserManager(
         mustChangePassword: Boolean,
         supabaseToken: String? = null,
         mode: DatabaseMode = DatabaseMode.LOCAL,
-        cloudProvider: CloudProvider = CloudProvider.DEFAULT
+        cloudProvider: CloudProvider = CloudProvider.DEFAULT,
+        rememberMe: Boolean = true,
+        lastIdentifier: String? = null
     ) {
         context.dataStore.edit { prefs ->
             prefs[USER_ID_KEY] = userId
             prefs[USERNAME_KEY] = username
             prefs[MUST_CHANGE_PASSWORD_KEY] = mustChangePassword
+            prefs[REMEMBER_ME_KEY] = rememberMe
+            if (rememberMe) {
+                prefs.remove(EPHEMERAL_SESSION_KEY)
+            } else {
+                prefs[EPHEMERAL_SESSION_KEY] = true
+            }
             if (mode == DatabaseMode.SUPABASE || !supabaseToken.isNullOrBlank()) {
                 prefs[CLOUD_PROVIDER_KEY] = cloudProvider.name
                 prefs[userIdKeyFor(cloudProvider)] = userId
                 prefs[usernameKeyFor(cloudProvider)] = username
                 prefs[mustChangePasswordKeyFor(cloudProvider)] = mustChangePassword
+                val lastKey = if (cloudProvider == CloudProvider.ARIANET) LAST_ARIANET_IDENTIFIER_KEY else LAST_SUPABASE_IDENTIFIER_KEY
+                if (!lastIdentifier.isNullOrBlank()) {
+                    if (rememberMe) prefs[lastKey] = lastIdentifier else prefs.remove(lastKey)
+                }
                 if (!supabaseToken.isNullOrBlank()) {
                     val encrypted = tokenVault.encryptForStorage(supabaseToken)
                     val targetTokenKey = tokenKeyFor(cloudProvider)
@@ -889,6 +1103,9 @@ class UserManager(
                 prefs[LOCAL_USER_ID_KEY] = userId
                 prefs[LOCAL_USERNAME_KEY] = username
                 prefs[LOCAL_MUST_CHANGE_PASSWORD_KEY] = mustChangePassword
+                if (!lastIdentifier.isNullOrBlank()) {
+                    if (rememberMe) prefs[LAST_LOCAL_IDENTIFIER_KEY] = lastIdentifier else prefs.remove(LAST_LOCAL_IDENTIFIER_KEY)
+                }
             }
             prefs[DATABASE_MODE_KEY] = mode.name
         }
@@ -993,8 +1210,10 @@ class UserManager(
     }
 
     suspend fun logout() {
+        ephemeralSessionActiveInProcess = false
         val mode = databaseMode.first()
         val activeProvider = cloudProvider.first()
+        context.dataStore.edit { prefs -> prefs.remove(EPHEMERAL_SESSION_KEY) }
         if (mode == DatabaseMode.SUPABASE) {
             supabaseLogService.logout(provider = activeProvider)
             clearUserSessionPrefs(

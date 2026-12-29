@@ -113,6 +113,27 @@ object SupabaseManager {
         return BuildConfig.TURNSTILE_SITE_KEY.trim().ifBlank { DEFAULT_TURNSTILE_SITE_KEY }
     }
 
+    @Volatile
+    private var googleWebClientIdOverride: String = ""
+
+    fun updateGoogleWebClientIdOverride(clientId: String) {
+        googleWebClientIdOverride = clientId.trim()
+    }
+
+    fun getGoogleWebClientIdDefault(): String {
+        val raw = BuildConfig.GOOGLE_WEB_CLIENT_ID.trim()
+        val lower = raw.lowercase()
+        return if (raw.isBlank() || lower.startsWith("your_")) "" else raw
+    }
+
+    fun getGoogleWebClientId(): String =
+        googleWebClientIdOverride.ifBlank { getGoogleWebClientIdDefault() }
+
+    fun isGoogleSignInConfigured(): Boolean {
+        val id = getGoogleWebClientId()
+        return id.isNotBlank() && id.endsWith(".apps.googleusercontent.com", ignoreCase = true)
+    }
+
     fun getTurnstileBaseUrl(): String =
         TURNSTILE_BASE_URL.trim().ifBlank { "https://localhost/" }
 

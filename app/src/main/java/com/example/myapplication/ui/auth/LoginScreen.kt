@@ -54,7 +54,10 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -76,9 +79,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.platform.LocalAutofillManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentType
+import androidx.compose.ui.semantics.semantics
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import kotlinx.coroutines.launch
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -132,6 +148,9 @@ fun LoginScreen(
     val cloudProvider by viewModel.cloudProvider.collectAsStateWithLifecycle()
     val cloudProviderOverrides by viewModel.cloudProviderOverrides.collectAsStateWithLifecycle()
     val cloudProviderConfigs by viewModel.cloudProviderConfigs.collectAsStateWithLifecycle()
+    val googleClientIdOverride by viewModel.googleWebClientIdOverride.collectAsStateWithLifecycle()
+    val rememberMe by viewModel.rememberMe.collectAsStateWithLifecycle()
+    val lastIdentifiers by viewModel.lastIdentifiers.collectAsStateWithLifecycle()
     val authStep by viewModel.authStep.collectAsStateWithLifecycle()
     val pendingVerificationEmail by viewModel.pendingVerificationEmail.collectAsStateWithLifecycle()
     val loginPrefillIdentifier by viewModel.loginPrefillIdentifier.collectAsStateWithLifecycle()
@@ -152,8 +171,19 @@ fun LoginScreen(
     val serverError by LogServerService.serverErrorFlow.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
+    val autofillManager = LocalAutofillManager.current
+    val coroutineScope = rememberCoroutineScope()
     val activeCloudConfig = cloudProviderConfigs[cloudProvider] ?: SupabaseManager.getProviderConfig(cloudProvider)
     val activeCloudConfigured = activeCloudConfig.isConfigured()
+    val resolvedGoogleClientId = remember(googleClientIdOverride) {
+        googleClientIdOverride.trim().ifBlank { SupabaseManager.getGoogleWebClientIdDefault() }
+    }
+    val googleSignInConfigured = remember(resolvedGoogleClientId) {
+        resolvedGoogleClientId.isNotBlank() &&
+            resolvedGoogleClientId.endsWith(".apps.googleusercontent.com", ignoreCase = true)
+    }
+    val currentIdentifierKey = if (currentDbMode == DatabaseMode.LOCAL) "LOCAL" else cloudProvider.name
+    val savedIdentifierForMode = lastIdentifiers[currentIdentifierKey].orEmpty()
     val displayedHost = remember(isServerRunning, activeServerPort, activeServerHost) {
         LogServerService.getDisplayHost(activeServerHost)
     }
@@ -190,6 +220,12 @@ fun LoginScreen(
         }
     }
 
+    LaunchedEffect(currentIdentifierKey, savedIdentifierForMode) {
+        if (identifier.isBlank() && savedIdentifierForMode.isNotBlank()) {
+            identifier = savedIdentifierForMode
+        }
+    }
+
     LaunchedEffect(addressCopied) {
         if (addressCopied) {
             delay(1800)
@@ -212,16 +248,65 @@ fun LoginScreen(
     fun submitSignIn() {
         if (!isSignInSubmitEnabled) return
         focusManager.clearFocus()
-        viewModel.login(identifier, password, onLoginSuccess)
+        autofillManager?.commit()
+        viewModel.login(
+            username = identifier,
+            passwordPlain = password,
+            onSuccess = onLoginSuccess,
+            rememberMe = rememberMe
+        )
+    }
+
+    fun launchGoogleSignIn() {
+        if (loading) return
+        if (!googleSignInConfigured) {
+            showProviderConfigDialog = true
+            return
+        }
+        viewModel.clearMessages()
+        coroutineScope.launch {
+            try {
+                val credentialManager = CredentialManager.create(context)
+                val option = GetSignInWithGoogleOption.Builder(resolvedGoogleClientId)
+                    .build()
+                val request = GetCredentialRequest.Builder()
+                    .addCredentialOption(option)
+                    .build()
+                val result = credentialManager.getCredential(context = context, request = request)
+                val credential = result.credential
+                if (credential is CustomCredential &&
+                    credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                ) {
+                    val googleCred = GoogleIdTokenCredential.createFrom(credential.data)
+                    viewModel.loginWithGoogle(
+                        idToken = googleCred.idToken,
+                        rememberMe = rememberMe,
+                        onSuccess = onLoginSuccess
+                    )
+                } else {
+                    viewModel.showAuthError("Unexpected credential type returned by Google.")
+                }
+            } catch (_: GetCredentialCancellationException) {
+                // User dismissed account picker; keep UI quiet.
+            } catch (e: GetCredentialException) {
+                viewModel.showAuthError(e.localizedMessage ?: "Google Sign-In failed.")
+            } catch (e: Exception) {
+                viewModel.showAuthError(e.localizedMessage ?: "Google Sign-In is unavailable on this device.")
+            }
+        }
     }
 
     if (showProviderConfigDialog) {
         CloudProviderConfigDialog(
             provider = cloudProvider,
             currentOverride = cloudProviderOverrides[cloudProvider],
+            currentGoogleWebClientIdOverride = googleClientIdOverride,
             onDismiss = { showProviderConfigDialog = false },
             onSave = { url, anonKey, onDone ->
                 viewModel.saveCloudProviderConfig(cloudProvider, url, anonKey, onDone)
+            },
+            onSaveGoogleClientId = { clientId, onDone ->
+                viewModel.saveGoogleWebClientId(clientId, onDone)
             }
         )
     }
@@ -640,6 +725,9 @@ fun LoginScreen(
                                                 },
                                                 modifier = Modifier
                                                     .fillMaxWidth()
+                                                    .semantics {
+                                                        contentType = if (isLocal) ContentType.Username else (ContentType.Username + ContentType.EmailAddress)
+                                                    }
                                                     .testTag("username_input"),
                                                 singleLine = true,
                                                 shape = RoundedCornerShape(10.dp),
@@ -667,6 +755,9 @@ fun LoginScreen(
                                                 },
                                                 modifier = Modifier
                                                     .fillMaxWidth()
+                                                    .semantics {
+                                                        contentType = ContentType.Password
+                                                    }
                                                     .testTag("password_input"),
                                                 singleLine = true,
                                                 shape = RoundedCornerShape(10.dp),
@@ -691,7 +782,35 @@ fun LoginScreen(
                                                 colors = authOutlinedFieldColors()
                                             )
 
-                                            Spacer(modifier = Modifier.height(20.dp))
+                                            Spacer(modifier = Modifier.height(8.dp))
+
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 48.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable { viewModel.setRememberMe(!rememberMe) }
+                                                    .padding(end = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Checkbox(
+                                                    checked = rememberMe,
+                                                    onCheckedChange = { viewModel.setRememberMe(it) },
+                                                    colors = CheckboxDefaults.colors(
+                                                        checkedColor = MaterialTheme.colorScheme.primary,
+                                                        uncheckedColor = MaterialTheme.colorScheme.outline
+                                                    ),
+                                                    modifier = Modifier.testTag("remember_me_checkbox")
+                                                )
+                                                Text(
+                                                    text = "Keep me signed in",
+                                                    fontFamily = GeistFontFamily,
+                                                    fontSize = 13.sp,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
+
+                                            Spacer(modifier = Modifier.height(10.dp))
 
                                             Button(
                                                 onClick = { submitSignIn() },
@@ -735,6 +854,64 @@ fun LoginScreen(
                                                         fontSize = 14.sp
                                                     )
                                                 }
+                                            }
+
+                                            Spacer(modifier = Modifier.height(14.dp))
+
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                HorizontalDivider(
+                                                    modifier = Modifier.weight(1f),
+                                                    color = MaterialTheme.colorScheme.outlineVariant
+                                                )
+                                                Text(
+                                                    text = "or",
+                                                    fontFamily = GeistFontFamily,
+                                                    fontSize = 12.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                HorizontalDivider(
+                                                    modifier = Modifier.weight(1f),
+                                                    color = MaterialTheme.colorScheme.outlineVariant
+                                                )
+                                            }
+
+                                            Spacer(modifier = Modifier.height(14.dp))
+
+                                            OutlinedButton(
+                                                onClick = { launchGoogleSignIn() },
+                                                enabled = !loading,
+                                                shape = RoundedCornerShape(12.dp),
+                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                                colors = ButtonDefaults.outlinedButtonColors(
+                                                    contentColor = MaterialTheme.colorScheme.onSurface
+                                                ),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(48.dp)
+                                                    .testTag("google_sign_in_button")
+                                            ) {
+                                                Text(
+                                                    text = "G",
+                                                    fontFamily = SpaceGroteskFontFamily,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 16.sp,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                Spacer(modifier = Modifier.width(10.dp))
+                                                Text(
+                                                    text = if (googleSignInConfigured) {
+                                                        "Continue with Google"
+                                                    } else {
+                                                        "Set up Google Sign-In"
+                                                    },
+                                                    fontFamily = GeistFontFamily,
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 14.sp
+                                                )
                                             }
 
                                             Spacer(modifier = Modifier.height(14.dp))

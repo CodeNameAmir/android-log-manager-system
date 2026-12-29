@@ -721,6 +721,63 @@ class SupabaseLogService(
         }
     }
 
+    suspend fun loginWithGoogle(
+        idToken: String,
+        persistToClientSession: Boolean = true,
+        provider: CloudProvider = effectiveProvider()
+    ): SupabaseLoginResult {
+        if (!configProvider.isConfigured(provider)) {
+            return SupabaseLoginResult.Failure("${provider.label} is not configured.")
+        }
+        if (networkAvailabilityProvider?.invoke() == false) {
+            return SupabaseLoginResult.Failure("No internet connection. Cannot reach ${provider.shortLabel} server.")
+        }
+        val cleanToken = idToken.trim()
+        if (cleanToken.isBlank()) {
+            return SupabaseLoginResult.Failure("Missing Google ID token.")
+        }
+        return try {
+            val baseUrl = configProvider.supabaseUrl(provider).trimEnd('/')
+            val anonKey = configProvider.anonKey(provider)
+            val payload = buildJsonObject {
+                put("action", "google_login")
+                put("id_token", cleanToken)
+            }.toString()
+
+            val httpResponse = httpTransport.postJson(
+                url = "$baseUrl/functions/v1/public-auth",
+                headers = edgeFunctionHeaders(anonKey),
+                jsonBody = payload
+            )
+
+            if (httpResponse.statusCode in 200..299) {
+                val response = authJson.decodeFromString<LbLoginResponse>(httpResponse.body)
+                if (persistToClientSession && inIsolatedScope.get() != true && provider == _activeProvider.value) {
+                    setSessionToken(response.token)
+                }
+                SupabaseLoginResult.Success(
+                    user = User(
+                        id = response.user.id,
+                        username = response.user.username,
+                        passwordHash = "",
+                        createdAt = System.currentTimeMillis(),
+                        mustChangePassword = response.user.mustChangePassword
+                    ),
+                    sessionToken = response.token
+                )
+            } else {
+                val dto = runCatching { authJson.decodeFromString<PublicAuthResponseDto>(httpResponse.body) }.getOrNull()
+                val msg = dto?.message?.takeIf { it.isNotBlank() }
+                    ?: dto?.error?.takeIf { it.isNotBlank() }
+                    ?: formatSupabaseError(RuntimeException(httpResponse.body), "public-auth")
+                SupabaseLoginResult.Failure(message = msg)
+            }
+        } catch (e: Exception) {
+            safeLogError(tag, "public-auth google_login failed", e)
+            SupabaseLoginResult.Failure(formatSupabaseError(e, "public-auth"))
+        }
+    }
+
     suspend fun signupWithTurnstile(
         email: String,
         username: String,

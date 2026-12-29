@@ -193,6 +193,58 @@ fun DeleteLogConfirmDialog(
 }
 
 @Composable
+fun LogoutConfirmDialog(
+    username: String? = null,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("logout_confirm_dialog"),
+        title = {
+            Text(
+                "Sign Out",
+                fontFamily = SpaceGroteskFontFamily,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            val message = if (!username.isNullOrBlank()) {
+                "Are you sure you want to sign out of \"$username\"?"
+            } else {
+                "Are you sure you want to sign out of your account?"
+            }
+            Text(message)
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.testTag("logout_confirm_button")
+            ) {
+                Text("Sign Out")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("logout_cancel_button")
+            ) {
+                Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        },
+        shape = RoundedCornerShape(20.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+@Composable
 fun DatabaseSourceDialog(
     viewModel: LogViewModel,
     context: Context,

@@ -33,10 +33,11 @@
 // =============================================================================
 
 const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+const GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo";
 const RESEND_API_URL = "https://api.resend.com/emails";
 const MAX_REQUEST_BYTES = 16_384;
 
-type PublicAuthAction = "signup" | "resend_otp";
+type PublicAuthAction = "signup" | "resend_otp" | "google_login";
 
 interface RpcResult {
   ok?: boolean;
@@ -48,6 +49,8 @@ interface RpcResult {
   username?: string | null;
   expires_at?: string | null;
   retry_after_seconds?: number;
+  token?: string;
+  user?: { id?: string; username?: string; must_change_password?: boolean };
 }
 
 interface TurnstileResponse {
@@ -279,14 +282,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const appName = (Deno.env.get("APP_NAME") ?? "Logbook").trim() || "Logbook";
   const otpTtlMinutes = clampInt(Deno.env.get("OTP_TTL_MINUTES"), 10, 5, 60);
 
-  if (
-    !supabaseUrl.startsWith("https://") ||
-    !serviceRoleKey ||
-    !turnstileSecret ||
-    !resendApiKey ||
-    !fromEmail
-  ) {
-    console.error("public-auth is missing one or more required environment secrets");
+  if (!supabaseUrl.startsWith("https://") || !serviceRoleKey) {
+    console.error("public-auth is missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
     return jsonResponse(
       500,
       { ok: false, code: "SERVER_MISCONFIGURED", message: "Auth service is not configured." },
@@ -315,11 +312,100 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   const action = (typeof body.action === "string" ? body.action.trim() : "") as PublicAuthAction;
+
+  if (action === "google_login") {
+    const allowedAudiences = (Deno.env.get("GOOGLE_WEB_CLIENT_ID") ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowedAudiences.length === 0) {
+      return jsonResponse(
+        500,
+        { ok: false, code: "GOOGLE_NOT_CONFIGURED", message: "Google Sign-In is not configured on the server." },
+        req,
+      );
+    }
+    const idToken = typeof body.id_token === "string" ? body.id_token.trim() : "";
+    if (!idToken || idToken.length > 8192) {
+      return jsonResponse(400, { ok: false, code: "INVALID_ID_TOKEN", message: "Missing Google ID token." }, req);
+    }
+
+    try {
+      const verifyUrl = `${GOOGLE_TOKENINFO_URL}?id_token=${encodeURIComponent(idToken)}`;
+      const verifyRes = await fetch(verifyUrl, { method: "GET" });
+      if (!verifyRes.ok) {
+        return jsonResponse(401, { ok: false, code: "INVALID_GOOGLE_TOKEN", message: "Google token verification failed." }, req);
+      }
+      const claims = (await verifyRes.json()) as Record<string, string | undefined>;
+      const iss = (claims.iss ?? "").trim();
+      const aud = (claims.aud ?? "").trim();
+      const emailClaim = (claims.email ?? "").trim().toLowerCase();
+      const sub = (claims.sub ?? "").trim();
+      const emailVerified = (claims.email_verified ?? "").toLowerCase() === "true";
+      const exp = Number.parseInt(claims.exp ?? "0", 10);
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      if (
+        (iss !== "https://accounts.google.com" && iss !== "accounts.google.com") ||
+        !allowedAudiences.includes(aud) ||
+        !emailVerified ||
+        !isValidEmail(emailClaim) ||
+        !sub ||
+        !Number.isFinite(exp) ||
+        exp <= nowSec
+      ) {
+        return jsonResponse(401, { ok: false, code: "INVALID_GOOGLE_TOKEN", message: "Google account token could not be verified." }, req);
+      }
+
+      const rpcRes = await callServiceRpc(
+        supabaseUrl,
+        serviceRoleKey,
+        "lb_service_google_login",
+        {
+          p_email: emailClaim,
+          p_google_sub: sub,
+          p_display_name: (claims.name ?? claims.given_name ?? "").trim() || null,
+        },
+      );
+
+      if (!rpcRes || !rpcRes.ok || !rpcRes.token || !rpcRes.user) {
+        const status = rpcRes?.code === "GOOGLE_ACCOUNT_MISMATCH" ? 409 : 400;
+        return jsonResponse(
+          status,
+          { ok: false, code: rpcRes?.code ?? "GOOGLE_LOGIN_FAILED", message: rpcRes?.message ?? "Google sign-in failed." },
+          req,
+        );
+      }
+
+      return jsonResponse(
+        200,
+        {
+          ok: true,
+          token: rpcRes.token,
+          user: rpcRes.user,
+        },
+        req,
+      );
+    } catch (err) {
+      console.error("public-auth google_login failed:", err instanceof Error ? err.message : String(err));
+      return jsonResponse(500, { ok: false, code: "INTERNAL_ERROR", message: "Google sign-in failed. Please try again." }, req);
+    }
+  }
+
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const turnstileToken = typeof body.turnstile_token === "string" ? body.turnstile_token.trim() : "";
 
   if (action !== "signup" && action !== "resend_otp") {
     return jsonResponse(400, { ok: false, code: "INVALID_ACTION", message: "Unsupported action." }, req);
+  }
+
+  if (!turnstileSecret || !resendApiKey || !fromEmail) {
+    console.error("public-auth is missing Turnstile or Resend secrets");
+    return jsonResponse(
+      500,
+      { ok: false, code: "SERVER_MISCONFIGURED", message: "Auth service is not configured." },
+      req,
+    );
   }
 
   if (!isValidEmail(email)) {

@@ -49,15 +49,21 @@ import com.example.myapplication.ui.theme.SpaceMonoFontFamily
 fun CloudProviderConfigDialog(
     provider: CloudProvider,
     currentOverride: CloudProviderConfig?,
+    currentGoogleWebClientIdOverride: String = "",
     onDismiss: () -> Unit,
-    onSave: (url: String, anonKey: String, onDone: (Boolean, String?) -> Unit) -> Unit
+    onSave: (url: String, anonKey: String, onDone: (Boolean, String?) -> Unit) -> Unit,
+    onSaveGoogleClientId: ((clientId: String, onDone: (Boolean, String?) -> Unit) -> Unit)? = null
 ) {
     val defaultConfig = remember(provider) { SupabaseManager.getBuildConfigDefault(provider) }
+    val defaultGoogleClientId = remember { SupabaseManager.getGoogleWebClientIdDefault() }
     var urlInput by remember(provider, currentOverride?.url) {
         mutableStateOf(currentOverride?.url.orEmpty())
     }
     var anonKeyInput by remember(provider, currentOverride?.anonKey) {
         mutableStateOf(currentOverride?.anonKey.orEmpty())
+    }
+    var googleClientIdInput by remember(currentGoogleWebClientIdOverride) {
+        mutableStateOf(currentGoogleWebClientIdOverride)
     }
     var errorMessage by remember(provider) { mutableStateOf<String?>(null) }
     var isSaving by remember { mutableStateOf(false) }
@@ -197,6 +203,31 @@ fun CloudProviderConfigDialog(
                         .testTag("cloud_provider_anon_key_input")
                 )
 
+                if (onSaveGoogleClientId != null) {
+                    OutlinedTextField(
+                        value = googleClientIdInput,
+                        onValueChange = {
+                            googleClientIdInput = it
+                            errorMessage = null
+                        },
+                        label = { Text("Google Web Client ID (optional)", fontFamily = GeistFontFamily) },
+                        placeholder = {
+                            Text(
+                                text = defaultGoogleClientId.ifBlank { "xxxx.apps.googleusercontent.com" },
+                                fontFamily = SpaceMonoFontFamily,
+                                fontSize = 11.5.sp
+                            )
+                        },
+                        singleLine = true,
+                        enabled = !isSaving,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = fieldColors,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("google_web_client_id_input")
+                    )
+                }
+
                 errorMessage?.let { err ->
                     Text(
                         text = err,
@@ -241,14 +272,29 @@ fun CloudProviderConfigDialog(
                         errorMessage = validationErr
                         return@Button
                     }
+                    val cleanGoogleId = googleClientIdInput.trim()
+                    if (onSaveGoogleClientId != null && cleanGoogleId.isNotBlank() &&
+                        !cleanGoogleId.endsWith(".apps.googleusercontent.com", ignoreCase = true)
+                    ) {
+                        errorMessage = "Google Web Client ID must end with .apps.googleusercontent.com"
+                        return@Button
+                    }
                     isSaving = true
                     errorMessage = null
                     onSave(urlInput.trim(), anonKeyInput.trim()) { ok, err ->
-                        isSaving = false
-                        if (ok) {
-                            onDismiss()
-                        } else {
+                        if (!ok) {
+                            isSaving = false
                             errorMessage = err ?: "Unable to save configuration."
+                            return@onSave
+                        }
+                        if (onSaveGoogleClientId != null) {
+                            onSaveGoogleClientId(cleanGoogleId) { gOk, gErr ->
+                                isSaving = false
+                                if (gOk) onDismiss() else errorMessage = gErr ?: "Unable to save Google Client ID."
+                            }
+                        } else {
+                            isSaving = false
+                            onDismiss()
                         }
                     }
                 },

@@ -381,6 +381,50 @@
       font-weight: 600;
     }
     .policy-foot a:hover { text-decoration: underline; }
+    .remember-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 4px 0 16px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      min-height: 36px;
+    }
+    .remember-row input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
+    .auth-divider {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 16px 0 12px;
+      color: var(--text-dim);
+      font-size: 0.76rem;
+    }
+    .auth-divider::before,
+    .auth-divider::after {
+      content: '';
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+    .google-wrap {
+      display: flex;
+      justify-content: center;
+      min-height: 44px;
+    }
+    .google-hint {
+      margin-top: 8px;
+      text-align: center;
+      font-size: 0.74rem;
+      color: var(--text-dim);
+      line-height: 1.5;
+    }
   </style>
 </head>
 <body>
@@ -479,11 +523,22 @@
           <p id="passwordHint" style="display:none;margin-top:6px;font-size:0.74rem;color:var(--text-dim)"></p>
         </div>
 
+        <label class="remember-row" for="rememberMe">
+          <input type="checkbox" id="rememberMe" name="remember_me" checked>
+          <span data-i18n="rememberMe">Keep me signed in</span>
+        </label>
+
         <button type="submit" class="submit-btn" id="submitBtn">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
           <span id="submitLabel" data-i18n="signin">Sign In</span>
         </button>
       </form>
+
+      <div id="googleSection" style="display:none">
+        <div class="auth-divider"><span data-i18n="orDivider">or</span></div>
+        <div id="googleBtnContainer" class="google-wrap"></div>
+      </div>
+      <p id="googleHint" class="google-hint" style="display:none" data-i18n="googleNotConfigured"></p>
 
       <div id="localAuthSwitch" style="display:none;margin-top:14px;text-align:center;font-size:0.82rem;color:var(--text-muted)">
         <span id="switchPrompt">Don't have an account?</span>
@@ -549,7 +604,10 @@
         dark: 'Dark',
         dbLocal: 'Local',
         dbSupabase: 'Supabase',
-        dbArianet: 'Arianet'
+        dbArianet: 'Arianet',
+        rememberMe: 'Keep me signed in',
+        orDivider: 'or',
+        googleNotConfigured: 'Google Sign-In is available once GOOGLE_WEB_CLIENT_ID is configured in the app.'
       },
       fa: {
         brand: 'دفترچه لاگ',
@@ -584,7 +642,10 @@
         dark: 'تیره',
         dbLocal: 'لوکال',
         dbSupabase: 'Supabase',
-        dbArianet: 'Arianet'
+        dbArianet: 'Arianet',
+        rememberMe: 'مرا به خاطر بسپار',
+        orDivider: 'یا',
+        googleNotConfigured: 'ورود با گوگل پس از تنظیم GOOGLE_WEB_CLIENT_ID در برنامه فعال می‌شود.'
       }
     };
 
@@ -614,6 +675,113 @@
     let authMode = 'signin';
     let supabaseConfigured = false;
     let arianetConfigured = false;
+    let googleSignInEnabled = false;
+    let googleWebClientId = '';
+    let googleScriptLoaded = false;
+
+    const rememberCheckbox = document.getElementById('rememberMe');
+    if (rememberCheckbox) {
+      const savedRemember = localStorage.getItem('lb_remember_me');
+      rememberCheckbox.checked = savedRemember === null ? true : savedRemember === '1';
+      rememberCheckbox.addEventListener('change', () => {
+        localStorage.setItem('lb_remember_me', rememberCheckbox.checked ? '1' : '0');
+        if (!rememberCheckbox.checked) {
+          localStorage.removeItem('lb_last_user_' + selectedMode);
+        }
+      });
+    }
+
+    function prefillSavedUsername() {
+      const input = document.getElementById('username');
+      if (!input) return;
+      const saved = localStorage.getItem('lb_last_user_' + selectedMode) || '';
+      if (!input.value.trim() && saved) {
+        input.value = saved;
+      }
+    }
+
+    async function handleGoogleCredentialResponse(response) {
+      const errBox = document.getElementById('errBox');
+      const okBox = document.getElementById('okBox');
+      errBox.classList.remove('show');
+      okBox.classList.remove('show');
+      if (!response || !response.credential) {
+        errBox.textContent = 'Google sign-in did not return a credential.';
+        errBox.classList.add('show');
+        return;
+      }
+      try {
+        const payload = {
+          id_token: response.credential,
+          db_type: selectedMode === 'local' ? 'local' : 'postgres',
+          remember_me: rememberCheckbox ? String(rememberCheckbox.checked) : 'true'
+        };
+        if (selectedMode !== 'local') {
+          payload.cloud_provider = selectedMode;
+        }
+        const res = await fetch('/api/login/google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || 'Google sign-in failed');
+        }
+        window.location.href = '/';
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.add('show');
+      }
+    }
+
+    function mountGoogleButton() {
+      const section = document.getElementById('googleSection');
+      const hint = document.getElementById('googleHint');
+      const container = document.getElementById('googleBtnContainer');
+      if (!googleSignInEnabled || !googleWebClientId) {
+        if (section) section.style.display = 'none';
+        if (hint) hint.style.display = 'block';
+        return;
+      }
+      if (hint) hint.style.display = 'none';
+      if (section) section.style.display = 'block';
+
+      const initAndRender = () => {
+        if (!window.google || !window.google.accounts || !window.google.accounts.id || !container) return;
+        container.textContent = '';
+        window.google.accounts.id.initialize({
+          client_id: googleWebClientId,
+          callback: handleGoogleCredentialResponse,
+          auto_select: false
+        });
+        window.google.accounts.id.renderButton(container, {
+          theme: theme === 'dark' ? 'filled_black' : 'outline',
+          size: 'large',
+          shape: 'rectangular',
+          width: 320,
+          text: 'continue_with',
+          locale: lang === 'fa' ? 'fa' : 'en'
+        });
+      };
+
+      if (googleScriptLoaded) {
+        initAndRender();
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = () => {
+        googleScriptLoaded = true;
+        initAndRender();
+      };
+      script.onerror = () => {
+        if (section) section.style.display = 'none';
+      };
+      document.head.appendChild(script);
+    }
 
     function getProviderLabel(mode) {
       return mode === 'arianet' ? 'Arianet (Iran)' : 'Supabase (Global)';
@@ -725,6 +893,7 @@
       document.getElementById('errBox').classList.remove('show');
       document.getElementById('okBox').classList.remove('show');
       updateAuthUI();
+      prefillSavedUsername();
     }
 
     async function loadConfig() {
@@ -737,11 +906,14 @@
         arianetConfigured = typeof cfg.arianet_configured === 'boolean'
           ? cfg.arianet_configured
           : (!!cfg.postgres_connected && cfg.cloud_provider === 'arianet');
+        googleSignInEnabled = !!cfg.google_sign_in_enabled;
+        googleWebClientId = typeof cfg.google_web_client_id === 'string' ? cfg.google_web_client_id : '';
         if (!localStorage.getItem('lb_auth_mode') && !localStorage.getItem('lb_db_type')) {
           if (cfg.cloud_provider === 'arianet') selectedMode = 'arianet';
         }
       } catch {}
       setMode(selectedMode);
+      mountGoogleButton();
     }
 
     function applyPrefs() {
@@ -762,12 +934,14 @@
       lang = lang === 'en' ? 'fa' : 'en';
       localStorage.setItem('lb_lang', lang);
       applyPrefs();
+      if (googleSignInEnabled) mountGoogleButton();
     }
 
     function toggleTheme() {
       theme = theme === 'dark' ? 'light' : 'dark';
       localStorage.setItem('lb_theme', theme);
       applyPrefs();
+      if (googleSignInEnabled) mountGoogleButton();
     }
 
     function togglePassword() {
@@ -791,10 +965,13 @@
       span.textContent = authMode === 'signup' ? t.signingUp : t.signingIn;
 
       try {
+        const shouldRemember = rememberCheckbox ? rememberCheckbox.checked : true;
+        const enteredUsername = document.getElementById('username').value.trim();
         const payload = {
-          username: document.getElementById('username').value.trim(),
+          username: enteredUsername,
           password: document.getElementById('password').value,
-          db_type: selectedMode === 'local' ? 'local' : 'postgres'
+          db_type: selectedMode === 'local' ? 'local' : 'postgres',
+          remember_me: shouldRemember ? 'true' : 'false'
         };
         if (selectedMode !== 'local') {
           payload.cloud_provider = selectedMode;
@@ -812,6 +989,12 @@
         if (!res.ok) {
           throw new Error(data.error || 'Request failed');
         }
+        if (shouldRemember && enteredUsername) {
+          localStorage.setItem('lb_last_user_' + selectedMode, enteredUsername);
+        } else {
+          localStorage.removeItem('lb_last_user_' + selectedMode);
+        }
+        localStorage.setItem('lb_remember_me', shouldRemember ? '1' : '0');
         if (authMode === 'signup' && !data.auto_logged_in) {
           authMode = 'signin';
           updateAuthUI();
