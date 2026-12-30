@@ -153,6 +153,30 @@ sealed class SupabaseResendOtpResult {
     ) : SupabaseResendOtpResult()
 }
 
+sealed class SupabasePasswordResetRequestResult {
+    data class Success(val message: String) : SupabasePasswordResetRequestResult()
+    data class Failure(
+        val message: String,
+        val code: String? = null
+    ) : SupabasePasswordResetRequestResult()
+}
+
+sealed class SupabasePasswordResetResult {
+    data class Success(val message: String) : SupabasePasswordResetResult()
+    data class Failure(
+        val message: String,
+        val code: String? = null
+    ) : SupabasePasswordResetResult()
+}
+
+data class SupabaseUsernameChangeResult(
+    val success: Boolean,
+    val username: String? = null,
+    val code: String? = null,
+    val message: String? = null,
+    val user: com.example.myapplication.data.model.User? = null
+)
+
 @Serializable
 data class PublicAuthResponseDto(
     @SerialName("ok") val ok: Boolean? = null,
@@ -168,6 +192,13 @@ data class PublicAuthResponseDto(
 data class LbVerifyEmailResponseDto(
     @SerialName("ok") val ok: Boolean = false,
     @SerialName("verified") val verified: Boolean = false,
+    @SerialName("code") val code: String? = null,
+    @SerialName("message") val message: String? = null
+)
+
+@Serializable
+data class LbResetPasswordResponseDto(
+    @SerialName("ok") val ok: Boolean = false,
     @SerialName("code") val code: String? = null,
     @SerialName("message") val message: String? = null
 )

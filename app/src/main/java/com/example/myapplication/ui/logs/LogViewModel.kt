@@ -234,6 +234,14 @@ class LogViewModel(
         viewModelScope, SharingStarted.Eagerly, null
     )
 
+    val currentEmail: StateFlow<String?> = userManager.currentEmail.stateIn(
+        viewModelScope, SharingStarted.Eagerly, null
+    )
+
+    val hasPassword: StateFlow<Boolean> = userManager.hasPassword.stateIn(
+        viewModelScope, SharingStarted.Eagerly, true
+    )
+
     val mustChangePassword: StateFlow<Boolean> = userManager.mustChangePassword.stateIn(
         viewModelScope, SharingStarted.Eagerly, false
     )
@@ -280,6 +288,32 @@ class LogViewModel(
             val (ok, err) = userManager.changePassword(uid, currentPassword, newPassword)
             withContext(Dispatchers.Main) {
                 onResult(ok, err)
+            }
+        }
+    }
+
+    fun setPassword(
+        newPassword: String,
+        onResult: (Boolean, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            val uid = _userId.value ?: return@launch
+            val (ok, err) = userManager.setPassword(uid, newPassword)
+            withContext(Dispatchers.Main) {
+                onResult(ok, err)
+            }
+        }
+    }
+
+    fun changeUsername(
+        newUsername: String,
+        onResult: (Boolean, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            val uid = _userId.value ?: return@launch
+            val (ok, message) = userManager.changeUsername(uid, newUsername)
+            withContext(Dispatchers.Main) {
+                onResult(ok, message)
             }
         }
     }

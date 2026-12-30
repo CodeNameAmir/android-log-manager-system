@@ -66,7 +66,9 @@ interface LogDao {
     suspend fun createLocalUserHandlingLegacyMirror(
         username: String,
         passwordHash: String,
-        mustChangePassword: Boolean
+        mustChangePassword: Boolean,
+        email: String? = null,
+        hasPassword: Boolean = true
     ): User? {
         if (getLocalUserByUsernameIgnoreCase(username) != null) {
             return null
@@ -78,7 +80,9 @@ interface LogDao {
                 val newUser = User(
                     username = username,
                     passwordHash = passwordHash,
-                    mustChangePassword = mustChangePassword
+                    mustChangePassword = mustChangePassword,
+                    email = email,
+                    hasPassword = hasPassword
                 )
                 insertUser(newUser)
                 newUser
@@ -86,7 +90,9 @@ interface LogDao {
                 val upgraded = legacyMirror.copy(
                     username = username,
                     passwordHash = passwordHash,
-                    mustChangePassword = mustChangePassword
+                    mustChangePassword = mustChangePassword,
+                    email = email ?: legacyMirror.email,
+                    hasPassword = hasPassword
                 )
                 updateUser(upgraded)
                 upgraded
@@ -95,7 +101,9 @@ interface LogDao {
         val newUser = User(
             username = username,
             passwordHash = passwordHash,
-            mustChangePassword = mustChangePassword
+            mustChangePassword = mustChangePassword,
+            email = email,
+            hasPassword = hasPassword
         )
         insertUser(newUser)
         return newUser

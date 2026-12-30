@@ -113,6 +113,7 @@ fun LogListScreen(
     val isLoadingLogs = logsUiState is LogsUiState.Loading || isSwitchingDatabase || isRefreshing
     val toastState by viewModel.toastState.collectAsState()
     val mustChangePassword by viewModel.mustChangePassword.collectAsState()
+    val hasPassword by viewModel.hasPassword.collectAsState()
 
     val serverPort by viewModel.serverPort.collectAsState()
     val isServerRunning by LogServerService.isRunningFlow.collectAsState()
@@ -210,21 +211,39 @@ fun LogListScreen(
     }
 
     if (mustChangePassword) {
-        ChangePasswordDialog(
-            forced = true,
-            minPasswordLength = 6,
-            onDismiss = {},
-            onConfirm = { currentPw, newPw, onError ->
-                viewModel.changePassword(currentPw, newPw) { ok, err ->
-                    if (ok) {
-                        viewModel.showToast("Password updated successfully")
-                    } else {
-                        onError(err ?: "Failed to update password")
+        if (!hasPassword) {
+            SetPasswordDialog(
+                forced = true,
+                minPasswordLength = 6,
+                onDismiss = {},
+                onConfirm = { newPw, onError ->
+                    viewModel.setPassword(newPw) { ok, err ->
+                        if (ok) {
+                            viewModel.showToast("Password set successfully")
+                        } else {
+                            onError(err ?: "Failed to set password")
+                        }
                     }
-                }
-            },
-            onLogout = { showLogoutConfirmDialog = true }
-        )
+                },
+                onLogout = { showLogoutConfirmDialog = true }
+            )
+        } else {
+            ChangePasswordDialog(
+                forced = true,
+                minPasswordLength = 6,
+                onDismiss = {},
+                onConfirm = { currentPw, newPw, onError ->
+                    viewModel.changePassword(currentPw, newPw) { ok, err ->
+                        if (ok) {
+                            viewModel.showToast("Password updated successfully")
+                        } else {
+                            onError(err ?: "Failed to update password")
+                        }
+                    }
+                },
+                onLogout = { showLogoutConfirmDialog = true }
+            )
+        }
     }
 
     if (showLogoutConfirmDialog) {

@@ -85,6 +85,8 @@ class InMemoryRateLimiter(
 
 private val API_TOKEN_FORBIDDEN_EXACT_OR_PREFIX = listOf(
     "/api/change-password",
+    "/api/set-password",
+    "/api/change-username",
     "/api/admin",
     "/api/tokens",
     "/api/database-mode",
@@ -235,6 +237,8 @@ internal fun Application.installWebServerAuthInterceptor(
         val isAuthPath = path == "/api/login" ||
             path == "/api/login/google" ||
             path == "/api/signup" ||
+            path == "/api/auth/request-password-reset" ||
+            path == "/api/auth/reset-password" ||
             path == "/api/config" ||
             path == "/api/health" ||
             path == "/login" ||

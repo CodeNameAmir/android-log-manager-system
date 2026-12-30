@@ -24,12 +24,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.myapplication.R
 import com.example.myapplication.data.UserManager
 import com.example.myapplication.data.model.Category
 import com.example.myapplication.data.model.CloudProvider
@@ -38,11 +41,13 @@ import com.example.myapplication.data.model.LogEntry
 import com.example.myapplication.data.model.Tag
 import com.example.myapplication.data.model.User
 import com.example.myapplication.data.supabase.SupabaseConnectionStatus
+import com.example.myapplication.data.supabase.SupabaseLogService
 import com.example.myapplication.data.supabase.SupabaseManager
 import com.example.myapplication.service.LogServerService
 import com.example.myapplication.ui.components.CloudProviderConfigDialog
 import com.example.myapplication.ui.theme.SpaceGroteskFontFamily
 import com.example.myapplication.ui.theme.SpaceMonoFontFamily
+import java.util.Locale
 
 fun parseColor(colorString: String): Color {
     return try {
@@ -993,6 +998,248 @@ fun ChangePasswordDialog(
                 TextButton(onClick = onDismiss) {
                     Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+            }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface
+    )
+}
+
+@Composable
+fun SetPasswordDialog(
+    forced: Boolean = false,
+    minPasswordLength: Int = 6,
+    onDismiss: () -> Unit,
+    onConfirm: (newPassword: String, onError: (String) -> Unit) -> Unit,
+    onLogout: () -> Unit = {}
+) {
+    var newPassword by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var newPasswordVisible by remember { mutableStateOf(false) }
+    var confirmPasswordVisible by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var isSubmitting by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { if (!forced && !isSubmitting) onDismiss() },
+        shape = RoundedCornerShape(20.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Key,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    stringResource(R.string.account_set_password_title),
+                    fontFamily = SpaceGroteskFontFamily,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = stringResource(R.string.account_set_password_subtitle),
+                    fontSize = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = newPassword,
+                    onValueChange = { newPassword = it; errorMessage = null },
+                    label = { Text("New Password ($minPasswordLength–128 chars)") },
+                    visualTransformation = if (newPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    trailingIcon = {
+                        IconButton(onClick = { newPasswordVisible = !newPasswordVisible }) {
+                            Icon(
+                                imageVector = if (newPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (newPasswordVisible) "Hide password" else "Show password",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().testTag("set_new_password_input"),
+                    colors = obsidianDialogFieldColors()
+                )
+                OutlinedTextField(
+                    value = confirmPassword,
+                    onValueChange = { confirmPassword = it; errorMessage = null },
+                    label = { Text("Confirm New Password") },
+                    visualTransformation = if (confirmPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    trailingIcon = {
+                        IconButton(onClick = { confirmPasswordVisible = !confirmPasswordVisible }) {
+                            Icon(
+                                imageVector = if (confirmPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (confirmPasswordVisible) "Hide confirm password" else "Show confirm password",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().testTag("set_confirm_password_input"),
+                    colors = obsidianDialogFieldColors()
+                )
+                errorMessage?.let { err ->
+                    Text(err, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    when {
+                        newPassword.length < minPasswordLength ->
+                            errorMessage = "New password must be at least $minPasswordLength characters"
+                        newPassword.length > 128 ->
+                            errorMessage = "New password must be at most 128 characters"
+                        newPassword != confirmPassword ->
+                            errorMessage = "Passwords do not match"
+                        else -> {
+                            isSubmitting = true
+                            onConfirm(newPassword) { msg ->
+                                isSubmitting = false
+                                errorMessage = msg
+                            }
+                        }
+                    }
+                },
+                enabled = !isSubmitting,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ),
+                modifier = Modifier.testTag("confirm_set_password_button")
+            ) {
+                Text(if (isSubmitting) "Saving..." else "Set Password")
+            }
+        },
+        dismissButton = {
+            if (forced) {
+                TextButton(onClick = onLogout) {
+                    Text("Logout", color = MaterialTheme.colorScheme.error)
+                }
+            } else {
+                TextButton(onClick = onDismiss, enabled = !isSubmitting) {
+                    Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurface
+    )
+}
+
+@Composable
+fun ChangeUsernameDialog(
+    currentUsername: String,
+    onDismiss: () -> Unit,
+    onConfirm: (newUsername: String, onError: (String) -> Unit) -> Unit
+) {
+    var username by remember(currentUsername) { mutableStateOf(currentUsername) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var isSubmitting by remember { mutableStateOf(false) }
+
+    val normalized = username.trim().lowercase(Locale.US)
+    val isReserved = normalized == "admin"
+    val isFormatValid = SupabaseLogService.isValidCanonicalUsername(normalized)
+    val isUnchanged = normalized == currentUsername.trim().lowercase(Locale.US)
+
+    AlertDialog(
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        shape = RoundedCornerShape(20.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Edit,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    stringResource(R.string.account_change_username_title),
+                    fontFamily = SpaceGroteskFontFamily,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = {
+                        username = it
+                        errorMessage = null
+                    },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().testTag("change_username_input"),
+                    colors = obsidianDialogFieldColors()
+                )
+                Text(
+                    text = stringResource(R.string.account_username_rules),
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (username.isNotEmpty() && isReserved) {
+                    Text(
+                        text = stringResource(R.string.account_username_reserved),
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 12.sp
+                    )
+                } else if (username.isNotEmpty() && !isFormatValid) {
+                    Text(
+                        text = "Enter a valid lowercase username (2–64 characters).",
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 12.sp
+                    )
+                }
+                errorMessage?.let { err ->
+                    Text(err, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    when {
+                        !isFormatValid -> errorMessage = "Username must be 2–64 characters, start with a letter or number, and contain only lowercase letters, numbers, dots, underscores, or hyphens."
+                        isReserved -> errorMessage = "The username \"admin\" is reserved."
+                        isUnchanged -> onDismiss()
+                        else -> {
+                            isSubmitting = true
+                            onConfirm(normalized) { msg ->
+                                isSubmitting = false
+                                errorMessage = msg
+                            }
+                        }
+                    }
+                },
+                enabled = !isSubmitting && isFormatValid && !isReserved,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ),
+                modifier = Modifier.testTag("confirm_change_username_button")
+            ) {
+                Text(if (isSubmitting) "Saving..." else "Save Username")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
+                Text("Cancel", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
         containerColor = MaterialTheme.colorScheme.surfaceContainer,

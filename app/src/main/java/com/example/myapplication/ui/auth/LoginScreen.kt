@@ -166,6 +166,10 @@ fun LoginScreen(
     val resendCooldownSeconds by viewModel.resendCooldownSeconds.collectAsStateWithLifecycle()
     val signupTurnstileResetTrigger by viewModel.signupTurnstileResetTrigger.collectAsStateWithLifecycle()
     val resendTurnstileResetTrigger by viewModel.resendTurnstileResetTrigger.collectAsStateWithLifecycle()
+    val forgotPasswordPrefillEmail by viewModel.forgotPasswordPrefillEmail.collectAsStateWithLifecycle()
+    val forgotPasswordShowResetForm by viewModel.forgotPasswordShowResetForm.collectAsStateWithLifecycle()
+    val forgotPasswordCooldownSeconds by viewModel.forgotPasswordCooldownSeconds.collectAsStateWithLifecycle()
+    val forgotPasswordTurnstileResetTrigger by viewModel.forgotPasswordTurnstileResetTrigger.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val infoMessage by viewModel.infoMessage.collectAsStateWithLifecycle()
     val successMessage by viewModel.successMessage.collectAsStateWithLifecycle()
@@ -575,6 +579,7 @@ fun LoginScreen(
                                 AuthScreenStep.SIGN_IN -> "Sign in to Logbook"
                                 AuthScreenStep.SIGN_UP -> "Create Account"
                                 AuthScreenStep.VERIFY_EMAIL -> "Verify Email"
+                                AuthScreenStep.FORGOT_PASSWORD -> androidx.compose.ui.res.stringResource(R.string.auth_forgot_password_title)
                             }
                             val headerSubtitle = when (effectiveAuthStep) {
                                 AuthScreenStep.SIGN_IN -> if (isLocal) {
@@ -589,6 +594,11 @@ fun LoginScreen(
                                 }
                                 AuthScreenStep.VERIFY_EMAIL ->
                                     "Enter the 6-digit verification code sent to your email."
+                                AuthScreenStep.FORGOT_PASSWORD -> if (forgotPasswordShowResetForm) {
+                                    androidx.compose.ui.res.stringResource(R.string.auth_forgot_password_code_subtitle)
+                                } else {
+                                    androidx.compose.ui.res.stringResource(R.string.auth_forgot_password_subtitle)
+                                }
                             }
 
                             Row(
@@ -625,7 +635,9 @@ fun LoginScreen(
 
                             Spacer(modifier = Modifier.height(20.dp))
 
-                            if (effectiveAuthStep != AuthScreenStep.VERIFY_EMAIL) {
+                            if (effectiveAuthStep != AuthScreenStep.VERIFY_EMAIL &&
+                                effectiveAuthStep != AuthScreenStep.FORGOT_PASSWORD
+                            ) {
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(12.dp),
@@ -785,9 +797,39 @@ fun LoginScreen(
                                                 colors = authOutlinedFieldColors()
                                             )
 
-                                            Spacer(modifier = Modifier.height(14.dp))
+                                            Spacer(modifier = Modifier.height(10.dp))
 
-                                            AuthFieldLabel(text = "Password")
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                AuthFieldLabel(
+                                                    text = "Password",
+                                                    modifier = Modifier.padding(bottom = 0.dp)
+                                                )
+                                                if (!isLocal && activeCloudConfigured) {
+                                                    TextButton(
+                                                        onClick = {
+                                                            val prefill = identifier.trim().takeIf { it.contains("@") }.orEmpty()
+                                                            viewModel.navigateToForgotPassword(prefillEmail = prefill)
+                                                        },
+                                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                                        modifier = Modifier
+                                                            .defaultMinSize(minHeight = 48.dp)
+                                                            .testTag("forgot_password_button")
+                                                    ) {
+                                                        Text(
+                                                            text = androidx.compose.ui.res.stringResource(R.string.auth_forgot_password_link),
+                                                            fontFamily = GeistFontFamily,
+                                                            fontSize = 12.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Spacer(modifier = Modifier.height(2.dp))
                                             OutlinedTextField(
                                                 value = password,
                                                 onValueChange = {
@@ -1118,6 +1160,31 @@ fun LoginScreen(
                                             onTurnstileError = { /* Error is rendered inside TurnstileWidget */ },
                                             onBackToSignIn = { viewModel.navigateToSignIn() },
                                             cloudProvider = cloudProvider
+                                        )
+                                    }
+
+                                    AuthScreenStep.FORGOT_PASSWORD -> {
+                                        ForgotPasswordForm(
+                                            initialEmail = forgotPasswordPrefillEmail,
+                                            showCodeForm = forgotPasswordShowResetForm,
+                                            isDarkTheme = isDarkTheme,
+                                            loading = loading,
+                                            cooldownSeconds = forgotPasswordCooldownSeconds,
+                                            turnstileResetTrigger = forgotPasswordTurnstileResetTrigger,
+                                            cloudProvider = cloudProvider,
+                                            onClearError = { viewModel.clearError() },
+                                            onRequestResetCode = { mail, token, onCompleted ->
+                                                viewModel.requestPasswordReset(mail, token, onCompleted)
+                                            },
+                                            onSubmitResetPassword = { mail, code, newPassword ->
+                                                viewModel.resetPassword(mail, code, newPassword) { resetEmail ->
+                                                    identifier = resetEmail
+                                                    password = ""
+                                                }
+                                            },
+                                            onToggleStep = { showCode -> viewModel.setForgotPasswordStep(showCode) },
+                                            onTurnstileError = { /* Error is rendered inside TurnstileWidget */ },
+                                            onBackToSignIn = { viewModel.navigateToSignIn() }
                                         )
                                     }
                                 }

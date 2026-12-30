@@ -18,8 +18,11 @@ import com.example.myapplication.data.supabase.ProviderTokenBackingStore
 import com.example.myapplication.data.supabase.SupabaseLogService
 import com.example.myapplication.data.supabase.SupabaseLoginResult
 import com.example.myapplication.data.supabase.SupabaseManager
+import com.example.myapplication.data.supabase.SupabasePasswordResetRequestResult
+import com.example.myapplication.data.supabase.SupabasePasswordResetResult
 import com.example.myapplication.data.supabase.SupabaseResendOtpResult
 import com.example.myapplication.data.supabase.SupabaseSignupResult
+import com.example.myapplication.data.supabase.SupabaseUsernameChangeResult
 import com.example.myapplication.data.supabase.SupabaseVerifyEmailResult
 import com.example.myapplication.util.AndroidKeystoreTokenCipher
 import com.example.myapplication.util.FileUtils
@@ -45,6 +48,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 private val Context.dataStore by preferencesDataStore(name = "user_prefs")
 
@@ -79,14 +83,22 @@ class UserManager(
 ) {
     private val USER_ID_KEY = stringPreferencesKey("user_id")
     private val USERNAME_KEY = stringPreferencesKey("username")
+    private val EMAIL_KEY = stringPreferencesKey("email")
+    private val HAS_PASSWORD_KEY = booleanPreferencesKey("has_password")
     private val LOCAL_USER_ID_KEY = stringPreferencesKey("local_user_id")
     private val LOCAL_USERNAME_KEY = stringPreferencesKey("local_username")
+    private val LOCAL_EMAIL_KEY = stringPreferencesKey("local_email")
+    private val LOCAL_HAS_PASSWORD_KEY = booleanPreferencesKey("local_has_password")
     private val LOCAL_MUST_CHANGE_PASSWORD_KEY = booleanPreferencesKey("local_must_change_password")
     private val SUPABASE_USER_ID_KEY = stringPreferencesKey("supabase_user_id")
     private val SUPABASE_USERNAME_KEY = stringPreferencesKey("supabase_username")
+    private val SUPABASE_EMAIL_KEY = stringPreferencesKey("supabase_email")
+    private val SUPABASE_HAS_PASSWORD_KEY = booleanPreferencesKey("supabase_has_password")
     private val SUPABASE_MUST_CHANGE_PASSWORD_KEY = booleanPreferencesKey("supabase_must_change_password")
     private val ARIANET_USER_ID_KEY = stringPreferencesKey("arianet_user_id")
     private val ARIANET_USERNAME_KEY = stringPreferencesKey("arianet_username")
+    private val ARIANET_EMAIL_KEY = stringPreferencesKey("arianet_email")
+    private val ARIANET_HAS_PASSWORD_KEY = booleanPreferencesKey("arianet_has_password")
     private val ARIANET_MUST_CHANGE_PASSWORD_KEY = booleanPreferencesKey("arianet_must_change_password")
     private val DATABASE_MODE_KEY = stringPreferencesKey("database_mode")
     private val CLOUD_PROVIDER_KEY = stringPreferencesKey("cloud_provider")
@@ -108,6 +120,8 @@ class UserManager(
     private val GOOGLE_WEB_CLIENT_ID_OVERRIDE_KEY = stringPreferencesKey("google_web_client_id_override")
     private val GOOGLE_LOCAL_LINKS_KEY = stringPreferencesKey("google_local_links_json")
     private val tokenJson = Json { ignoreUnknownKeys = true }
+
+    private val sessionEpoch = AtomicLong(0L)
 
     @Volatile
     private var ephemeralSessionActiveInProcess: Boolean = false
@@ -159,6 +173,16 @@ class UserManager(
         CloudProvider.ARIANET -> ARIANET_USERNAME_KEY
     }
 
+    private fun emailKeyFor(provider: CloudProvider) = when (provider) {
+        CloudProvider.SUPABASE -> SUPABASE_EMAIL_KEY
+        CloudProvider.ARIANET -> ARIANET_EMAIL_KEY
+    }
+
+    private fun hasPasswordKeyFor(provider: CloudProvider) = when (provider) {
+        CloudProvider.SUPABASE -> SUPABASE_HAS_PASSWORD_KEY
+        CloudProvider.ARIANET -> ARIANET_HAS_PASSWORD_KEY
+    }
+
     private fun mustChangePasswordKeyFor(provider: CloudProvider) = when (provider) {
         CloudProvider.SUPABASE -> SUPABASE_MUST_CHANGE_PASSWORD_KEY
         CloudProvider.ARIANET -> ARIANET_MUST_CHANGE_PASSWORD_KEY
@@ -188,10 +212,12 @@ class UserManager(
                     prefs.remove(key)
                 }
                 prefs[mustChangePasswordKeyFor(provider)] = false
+                prefs[hasPasswordKeyFor(provider)] = true
                 if (parseMode(prefs[DATABASE_MODE_KEY]) == DatabaseMode.SUPABASE &&
                     parseProvider(prefs[CLOUD_PROVIDER_KEY]) == provider
                 ) {
                     prefs[MUST_CHANGE_PASSWORD_KEY] = false
+                    prefs[HAS_PASSWORD_KEY] = true
                 }
             }
         }
@@ -206,12 +232,16 @@ class UserManager(
                 prefs.remove(tokenKeyFor(expiredProvider))
                 prefs.remove(userIdKeyFor(expiredProvider))
                 prefs.remove(usernameKeyFor(expiredProvider))
+                prefs.remove(emailKeyFor(expiredProvider))
+                prefs.remove(hasPasswordKeyFor(expiredProvider))
                 prefs.remove(mustChangePasswordKeyFor(expiredProvider))
                 val activeMode = parseMode(prefs[DATABASE_MODE_KEY])
                 val activeProvider = parseProvider(prefs[CLOUD_PROVIDER_KEY])
                 if (activeMode == DatabaseMode.SUPABASE && activeProvider == expiredProvider) {
                     prefs.remove(USER_ID_KEY)
                     prefs.remove(USERNAME_KEY)
+                    prefs.remove(EMAIL_KEY)
+                    prefs.remove(HAS_PASSWORD_KEY)
                     prefs.remove(MUST_CHANGE_PASSWORD_KEY)
                 }
             }
@@ -337,8 +367,13 @@ class UserManager(
             supabaseLogService.clearActiveInMemorySession()
         }
 
+        if (switchActiveSession) {
+            sessionEpoch.incrementAndGet()
+        }
         val targetUserId = prefs[userIdKeyFor(provider)]?.takeIf { it.isNotBlank() }
         val targetUsername = prefs[usernameKeyFor(provider)]
+        val targetEmail = prefs[emailKeyFor(provider)]
+        val targetHasPassword = prefs[hasPasswordKeyFor(provider)] ?: true
         val targetMustChange = prefs[mustChangePasswordKeyFor(provider)] ?: false
         val targetToken = if (switchActiveSession && targetUserId != null) {
             tokenVault.readToken(provider)
@@ -356,12 +391,16 @@ class UserManager(
                 if (canRestoreTargetSession) {
                     editPrefs[USER_ID_KEY] = targetUserId
                     editPrefs[USERNAME_KEY] = targetUsername.orEmpty()
+                    if (!targetEmail.isNullOrBlank()) editPrefs[EMAIL_KEY] = targetEmail else editPrefs.remove(EMAIL_KEY)
+                    editPrefs[HAS_PASSWORD_KEY] = targetHasPassword
                     editPrefs[MUST_CHANGE_PASSWORD_KEY] = targetMustChange
                 } else {
                     // Target provider has no saved session; clear only the active session pointers
                     // while preserving every other mode/provider's isolated encrypted session.
                     editPrefs.remove(USER_ID_KEY)
                     editPrefs.remove(USERNAME_KEY)
+                    editPrefs.remove(EMAIL_KEY)
+                    editPrefs.remove(HAS_PASSWORD_KEY)
                     editPrefs.remove(MUST_CHANGE_PASSWORD_KEY)
                 }
             }
@@ -425,6 +464,28 @@ class UserManager(
                 prefs[usernameKeyFor(activeProvider)]
             }
             DatabaseMode.LOCAL -> prefs[LOCAL_USERNAME_KEY]
+        }
+    }
+
+    val currentEmail: Flow<String?> = context.dataStore.data.map { prefs ->
+        val sessionId = prefs[USER_ID_KEY]
+        if (sessionId.isNullOrBlank()) return@map null
+        when (parseMode(prefs[DATABASE_MODE_KEY])) {
+            DatabaseMode.SUPABASE -> {
+                val activeProvider = parseProvider(prefs[CLOUD_PROVIDER_KEY])
+                prefs[emailKeyFor(activeProvider)]?.takeIf { it.isNotBlank() }
+            }
+            DatabaseMode.LOCAL -> prefs[LOCAL_EMAIL_KEY]?.takeIf { it.isNotBlank() }
+        }
+    }
+
+    val hasPassword: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        when (parseMode(prefs[DATABASE_MODE_KEY])) {
+            DatabaseMode.SUPABASE -> {
+                val activeProvider = parseProvider(prefs[CLOUD_PROVIDER_KEY])
+                prefs[hasPasswordKeyFor(activeProvider)] ?: prefs[HAS_PASSWORD_KEY] ?: true
+            }
+            DatabaseMode.LOCAL -> prefs[LOCAL_HAS_PASSWORD_KEY] ?: prefs[HAS_PASSWORD_KEY] ?: true
         }
     }
 
@@ -521,6 +582,7 @@ class UserManager(
     }
 
     suspend fun setDatabaseMode(mode: DatabaseMode) {
+        sessionEpoch.incrementAndGet()
         if (mode == DatabaseMode.LOCAL) {
             supabaseLogService.clearWorkspaceError()
             supabaseLogService.clearActiveInMemorySession()
@@ -535,9 +597,13 @@ class UserManager(
                 context.dataStore.edit { editPrefs ->
                     editPrefs[LOCAL_USER_ID_KEY] = resolvedUser.id
                     editPrefs[LOCAL_USERNAME_KEY] = resolvedUser.username
+                    if (!resolvedUser.email.isNullOrBlank()) editPrefs[LOCAL_EMAIL_KEY] = resolvedUser.email else editPrefs.remove(LOCAL_EMAIL_KEY)
+                    editPrefs[LOCAL_HAS_PASSWORD_KEY] = resolvedUser.hasPassword
                     editPrefs[LOCAL_MUST_CHANGE_PASSWORD_KEY] = resolvedUser.mustChangePassword
                     editPrefs[USER_ID_KEY] = resolvedUser.id
                     editPrefs[USERNAME_KEY] = resolvedUser.username
+                    if (!resolvedUser.email.isNullOrBlank()) editPrefs[EMAIL_KEY] = resolvedUser.email else editPrefs.remove(EMAIL_KEY)
+                    editPrefs[HAS_PASSWORD_KEY] = resolvedUser.hasPassword
                     editPrefs[MUST_CHANGE_PASSWORD_KEY] = resolvedUser.mustChangePassword
                     editPrefs[DATABASE_MODE_KEY] = DatabaseMode.LOCAL.name
                 }
@@ -547,9 +613,13 @@ class UserManager(
                 context.dataStore.edit { editPrefs ->
                     editPrefs.remove(LOCAL_USER_ID_KEY)
                     editPrefs.remove(LOCAL_USERNAME_KEY)
+                    editPrefs.remove(LOCAL_EMAIL_KEY)
+                    editPrefs.remove(LOCAL_HAS_PASSWORD_KEY)
                     editPrefs.remove(LOCAL_MUST_CHANGE_PASSWORD_KEY)
                     editPrefs.remove(USER_ID_KEY)
                     editPrefs.remove(USERNAME_KEY)
+                    editPrefs.remove(EMAIL_KEY)
+                    editPrefs.remove(HAS_PASSWORD_KEY)
                     editPrefs.remove(MUST_CHANGE_PASSWORD_KEY)
                     editPrefs[DATABASE_MODE_KEY] = DatabaseMode.LOCAL.name
                 }
@@ -582,6 +652,9 @@ class UserManager(
         val provider = cloudProvider.first()
         if (!SupabaseManager.isConfigured(provider)) return
 
+        val prefsSnapshot = context.dataStore.data.first()
+        val preservedRememberMe = prefsSnapshot[REMEMBER_ME_KEY] ?: true
+        val epochAtStart = sessionEpoch.get()
         val tokenAtStart = supabaseLogService.getActiveToken()
         if (tokenAtStart.isNullOrBlank()) {
             logout()
@@ -595,6 +668,10 @@ class UserManager(
 
         val remoteUser = supabaseLogService.fetchMe()
         val tokenAfter = supabaseLogService.getActiveToken()
+        if (sessionEpoch.get() != epochAtStart) {
+            // User logged in, logged out, or switched provider while startup check was in flight.
+            return
+        }
         if (remoteUser != null) {
             if (tokenAfter != null && tokenAfter != tokenAtStart) {
                 // User signed into a newer session while startup check was in flight.
@@ -607,7 +684,10 @@ class UserManager(
                 mustChangePassword = remoteUser.mustChangePassword,
                 supabaseToken = tokenAfter ?: tokenAtStart,
                 mode = DatabaseMode.SUPABASE,
-                cloudProvider = provider
+                cloudProvider = provider,
+                rememberMe = preservedRememberMe,
+                email = remoteUser.email,
+                hasPassword = remoteUser.hasPassword
             )
         } else if (!supabaseLogService.hasActiveSession()) {
             // Session was rejected by lb_me as expired/invalid; ensure active provider state is cleared.
@@ -672,6 +752,7 @@ class UserManager(
                 return when (val result = supabaseLogService.login(cleanUsername, passwordPlain, provider = provider)) {
                     is SupabaseLoginResult.Success -> {
                         val remoteUser = result.user
+                        sessionEpoch.incrementAndGet()
                         _sessionExpiredMessage.value = null
                         supabaseLogService.setActiveProvider(provider)
                         supabaseLogService.setSessionToken(result.sessionToken)
@@ -684,7 +765,9 @@ class UserManager(
                             mode = DatabaseMode.SUPABASE,
                             cloudProvider = provider,
                             rememberMe = rememberMe,
-                            lastIdentifier = cleanUsername
+                            lastIdentifier = cleanUsername,
+                            email = remoteUser.email,
+                            hasPassword = remoteUser.hasPassword
                         )
                         UserLoginOutcome.Success
                     }
@@ -704,6 +787,7 @@ class UserManager(
             val user = logDao.getLocalUserByUsernameIgnoreCase(cleanUsername)
 
             if (user != null && PasswordUtils.checkPassword(passwordPlain, user.passwordHash)) {
+                sessionEpoch.incrementAndGet()
                 seedLocalDefaultsIfEmpty(user.id)
                 ephemeralSessionActiveInProcess = !rememberMe
                 saveSession(
@@ -712,7 +796,9 @@ class UserManager(
                     mustChangePassword = user.mustChangePassword,
                     mode = DatabaseMode.LOCAL,
                     rememberMe = rememberMe,
-                    lastIdentifier = cleanUsername
+                    lastIdentifier = cleanUsername,
+                    email = user.email,
+                    hasPassword = user.hasPassword
                 )
                 UserLoginOutcome.Success
             } else {
@@ -763,7 +849,7 @@ class UserManager(
             logDao.getLocalUserById(existingId)?.let { return it }
         }
 
-        val baseUsername = GoogleIdTokenVerifier.deriveSafeLocalUsername(verified.email, verified.displayName)
+        val baseUsername = deriveGoogleLocalPartUsername(verified.email, verified.displayName)
         var candidate = baseUsername
         var suffix = 0
         while (logDao.getLocalUserByUsernameIgnoreCase(candidate) != null) {
@@ -775,11 +861,28 @@ class UserManager(
         val created = logDao.createLocalUserHandlingLegacyMirror(
             username = candidate,
             passwordHash = PasswordUtils.hashPassword(randomSecret),
-            mustChangePassword = false
+            mustChangePassword = false,
+            email = verified.email?.trim()?.takeIf { it.isNotBlank() },
+            hasPassword = false
         ) ?: return null
         saveGoogleLocalLink(verified.sub, created.id)
         seedLocalDefaultsIfEmpty(created.id)
         return created
+    }
+
+    private fun deriveGoogleLocalPartUsername(email: String?, displayName: String?): String {
+        val localPart = email?.substringBefore("@")?.trim()?.lowercase(Locale.US)
+            ?.replace(Regex("[^a-z0-9._-]+"), "_")
+            ?.trim('.', '_', '-')
+            ?.takeIf { it.isNotEmpty() }
+        if (localPart != null) {
+            val normalized = if (localPart.first().isLetterOrDigit()) localPart else "u_$localPart"
+            if (normalized != "admin" && normalized.length >= 2) {
+                return normalized.take(64)
+            }
+            return if (normalized == "admin") "admin_google" else "${normalized}_g"
+        }
+        return GoogleIdTokenVerifier.deriveSafeLocalUsername(email.orEmpty(), displayName)
     }
 
     suspend fun loginWithGoogle(
@@ -803,6 +906,7 @@ class UserManager(
                 return when (val result = supabaseLogService.loginWithGoogle(idToken, provider = provider)) {
                     is SupabaseLoginResult.Success -> {
                         val remoteUser = result.user
+                        sessionEpoch.incrementAndGet()
                         _sessionExpiredMessage.value = null
                         supabaseLogService.setActiveProvider(provider)
                         supabaseLogService.setSessionToken(result.sessionToken)
@@ -815,7 +919,9 @@ class UserManager(
                             mode = DatabaseMode.SUPABASE,
                             cloudProvider = provider,
                             rememberMe = rememberMe,
-                            lastIdentifier = remoteUser.username
+                            lastIdentifier = remoteUser.username,
+                            email = remoteUser.email,
+                            hasPassword = remoteUser.hasPassword
                         )
                         UserLoginOutcome.Success
                     }
@@ -825,6 +931,7 @@ class UserManager(
 
             val localUser = loginOrCreateLocalGoogleUser(idToken)
                 ?: return UserLoginOutcome.Failure("Google account could not be verified.")
+            sessionEpoch.incrementAndGet()
             ephemeralSessionActiveInProcess = !rememberMe
             saveSession(
                 userId = localUser.id,
@@ -832,7 +939,9 @@ class UserManager(
                 mustChangePassword = false,
                 mode = DatabaseMode.LOCAL,
                 rememberMe = rememberMe,
-                lastIdentifier = localUser.username
+                lastIdentifier = localUser.username,
+                email = localUser.email,
+                hasPassword = localUser.hasPassword
             )
             UserLoginOutcome.Success
         } catch (e: Exception) {
@@ -904,6 +1013,50 @@ class UserManager(
         )
     }
 
+    suspend fun requestPasswordReset(
+        email: String,
+        turnstileToken: String
+    ): SupabasePasswordResetRequestResult {
+        syncCloudConfigToManager()
+        val provider = cloudProvider.first()
+        if (!SupabaseManager.isConfigured(provider)) {
+            return SupabasePasswordResetRequestResult.Failure(
+                "${provider.label} is not configured. Configure it or switch to Local SQLite."
+            )
+        }
+        if (!isInternetAvailable()) {
+            return SupabasePasswordResetRequestResult.Failure("No internet connection. Cannot reach ${provider.shortLabel} server.")
+        }
+        return supabaseLogService.requestPasswordReset(
+            email = email,
+            turnstileToken = turnstileToken,
+            provider = provider
+        )
+    }
+
+    suspend fun resetPassword(
+        email: String,
+        code: String,
+        newPassword: String
+    ): SupabasePasswordResetResult {
+        syncCloudConfigToManager()
+        val provider = cloudProvider.first()
+        if (!SupabaseManager.isConfigured(provider)) {
+            return SupabasePasswordResetResult.Failure(
+                "${provider.label} is not configured. Configure it or switch to Local SQLite."
+            )
+        }
+        if (!isInternetAvailable()) {
+            return SupabasePasswordResetResult.Failure("No internet connection. Cannot reach ${provider.shortLabel} server.")
+        }
+        return supabaseLogService.resetPassword(
+            email = email,
+            code = code,
+            newPassword = newPassword,
+            provider = provider
+        )
+    }
+
     suspend fun register(username: String, passwordPlain: String): Pair<Boolean, String?> {
         return try {
             val cleanUsername = username.trim()
@@ -924,14 +1077,18 @@ class UserManager(
             val newUser = logDao.createLocalUserHandlingLegacyMirror(
                 username = cleanUsername,
                 passwordHash = PasswordUtils.hashPassword(passwordPlain),
-                mustChangePassword = false
+                mustChangePassword = false,
+                hasPassword = true
             ) ?: return Pair(false, "Username \"$cleanUsername\" already exists.")
+            sessionEpoch.incrementAndGet()
             seedLocalDefaultsIfEmpty(newUser.id)
             saveSession(
                 userId = newUser.id,
                 username = newUser.username,
                 mustChangePassword = false,
-                mode = DatabaseMode.LOCAL
+                mode = DatabaseMode.LOCAL,
+                email = newUser.email,
+                hasPassword = true
             )
             Pair(true, null)
         } catch (e: Exception) {
@@ -1049,7 +1206,8 @@ class UserManager(
             if (localUser != null) {
                 logDao.updateUser(
                     localUser.copy(
-                        mustChangePassword = false
+                        mustChangePassword = false,
+                        hasPassword = true
                     )
                 )
             }
@@ -1059,13 +1217,21 @@ class UserManager(
             }
             context.dataStore.edit { prefs ->
                 prefs[mustChangePasswordKeyFor(provider)] = false
-                prefs[MUST_CHANGE_PASSWORD_KEY] = false
+                prefs[hasPasswordKeyFor(provider)] = true
+                result.user?.email?.takeIf { it.isNotBlank() }?.let { prefs[emailKeyFor(provider)] = it }
+                if (parseMode(prefs[DATABASE_MODE_KEY]) == DatabaseMode.SUPABASE &&
+                    parseProvider(prefs[CLOUD_PROVIDER_KEY]) == provider
+                ) {
+                    prefs[MUST_CHANGE_PASSWORD_KEY] = false
+                    prefs[HAS_PASSWORD_KEY] = true
+                    result.user?.email?.takeIf { it.isNotBlank() }?.let { prefs[EMAIL_KEY] = it }
+                }
             }
             return Pair(true, null)
         }
 
-        if (newPassword.length < 6) {
-            return Pair(false, "New password must be at least 6 characters.")
+        if (newPassword.length < 6 || newPassword.length > 128) {
+            return Pair(false, "New password must be between 6 and 128 characters.")
         }
         if (localUser == null || localUser.passwordHash.isBlank() ||
             !PasswordUtils.checkPassword(currentPassword, localUser.passwordHash)
@@ -1073,12 +1239,134 @@ class UserManager(
             return Pair(false, "Current password is incorrect.")
         }
         val nextHash = PasswordUtils.hashPassword(newPassword)
-        logDao.updateUser(localUser.copy(passwordHash = nextHash, mustChangePassword = false))
+        logDao.updateUser(localUser.copy(passwordHash = nextHash, mustChangePassword = false, hasPassword = true))
         context.dataStore.edit { prefs ->
             prefs[LOCAL_MUST_CHANGE_PASSWORD_KEY] = false
+            prefs[LOCAL_HAS_PASSWORD_KEY] = true
             prefs[MUST_CHANGE_PASSWORD_KEY] = false
+            prefs[HAS_PASSWORD_KEY] = true
         }
         return Pair(true, null)
+    }
+
+    suspend fun setPassword(
+        userId: String,
+        newPassword: String
+    ): Pair<Boolean, String?> {
+        if (newPassword.length < 6 || newPassword.length > 128) {
+            return Pair(false, "New password must be between 6 and 128 characters.")
+        }
+        val mode = databaseMode.first()
+        val localUser = logDao.getUserById(userId)
+
+        if (mode == DatabaseMode.SUPABASE) {
+            val provider = cloudProvider.first()
+            if (!SupabaseManager.isConfigured(provider)) {
+                return Pair(false, "${provider.label} is not configured.")
+            }
+            if (!isInternetAvailable()) {
+                return Pair(false, "No internet connection. Cannot reach ${provider.shortLabel} server.")
+            }
+            val result = supabaseLogService.setPassword(newPassword, provider = provider)
+            if (!result.success) {
+                return Pair(false, result.errorMessage ?: "Failed to set password.")
+            }
+            if (localUser != null) {
+                logDao.updateUser(localUser.copy(mustChangePassword = false, hasPassword = true))
+            }
+            val rotatedToken = result.newToken?.takeIf { it.isNotBlank() }
+            if (rotatedToken != null) {
+                tokenVault.saveToken(provider, rotatedToken)
+            }
+            context.dataStore.edit { prefs ->
+                prefs[mustChangePasswordKeyFor(provider)] = false
+                prefs[hasPasswordKeyFor(provider)] = true
+                result.user?.email?.takeIf { it.isNotBlank() }?.let { prefs[emailKeyFor(provider)] = it }
+                if (parseMode(prefs[DATABASE_MODE_KEY]) == DatabaseMode.SUPABASE &&
+                    parseProvider(prefs[CLOUD_PROVIDER_KEY]) == provider
+                ) {
+                    prefs[MUST_CHANGE_PASSWORD_KEY] = false
+                    prefs[HAS_PASSWORD_KEY] = true
+                    result.user?.email?.takeIf { it.isNotBlank() }?.let { prefs[EMAIL_KEY] = it }
+                }
+            }
+            return Pair(true, null)
+        }
+
+        if (localUser == null) {
+            return Pair(false, "Account not found.")
+        }
+        if (localUser.hasPassword) {
+            return Pair(false, "A password is already set on this account. Use Change Password instead.")
+        }
+        val nextHash = PasswordUtils.hashPassword(newPassword)
+        logDao.updateUser(localUser.copy(passwordHash = nextHash, mustChangePassword = false, hasPassword = true))
+        context.dataStore.edit { prefs ->
+            prefs[LOCAL_MUST_CHANGE_PASSWORD_KEY] = false
+            prefs[LOCAL_HAS_PASSWORD_KEY] = true
+            prefs[MUST_CHANGE_PASSWORD_KEY] = false
+            prefs[HAS_PASSWORD_KEY] = true
+        }
+        return Pair(true, null)
+    }
+
+    suspend fun changeUsername(
+        userId: String,
+        newUsername: String
+    ): Pair<Boolean, String?> {
+        val normalized = newUsername.trim().lowercase(Locale.US)
+        if (!SupabaseLogService.isValidCanonicalUsername(normalized)) {
+            return Pair(
+                false,
+                "Username must be 2–64 characters, start with a letter or number, and use only lowercase letters, numbers, dots, underscores, or hyphens."
+            )
+        }
+        if (normalized == "admin") {
+            return Pair(false, "The username \"admin\" is reserved.")
+        }
+
+        val mode = databaseMode.first()
+        if (mode == DatabaseMode.SUPABASE) {
+            val provider = cloudProvider.first()
+            if (!SupabaseManager.isConfigured(provider)) {
+                return Pair(false, "${provider.label} is not configured.")
+            }
+            if (!isInternetAvailable()) {
+                return Pair(false, "No internet connection. Cannot reach ${provider.shortLabel} server.")
+            }
+            val result: SupabaseUsernameChangeResult = supabaseLogService.changeUsername(normalized, provider = provider)
+            if (!result.success) {
+                return Pair(false, result.message?.takeIf { it.isNotBlank() } ?: "Failed to update username.")
+            }
+            val updatedName = result.username ?: normalized
+            context.dataStore.edit { prefs ->
+                prefs[usernameKeyFor(provider)] = updatedName
+                result.user?.email?.takeIf { it.isNotBlank() }?.let { prefs[emailKeyFor(provider)] = it }
+                result.user?.let { prefs[hasPasswordKeyFor(provider)] = it.hasPassword }
+                if (parseMode(prefs[DATABASE_MODE_KEY]) == DatabaseMode.SUPABASE &&
+                    parseProvider(prefs[CLOUD_PROVIDER_KEY]) == provider
+                ) {
+                    prefs[USERNAME_KEY] = updatedName
+                    result.user?.email?.takeIf { it.isNotBlank() }?.let { prefs[EMAIL_KEY] = it }
+                    result.user?.let { prefs[HAS_PASSWORD_KEY] = it.hasPassword }
+                }
+            }
+            return Pair(true, result.message?.takeIf { it.isNotBlank() })
+        }
+
+        val localUser = logDao.getUserById(userId) ?: return Pair(false, "Account not found.")
+        val conflict = logDao.getLocalUserByUsernameIgnoreCase(normalized)
+        if (conflict != null && conflict.id != userId) {
+            return Pair(false, "This username is already taken. Please choose another.")
+        }
+        logDao.updateUser(localUser.copy(username = normalized))
+        context.dataStore.edit { prefs ->
+            prefs[LOCAL_USERNAME_KEY] = normalized
+            if (parseMode(prefs[DATABASE_MODE_KEY]) == DatabaseMode.LOCAL) {
+                prefs[USERNAME_KEY] = normalized
+            }
+        }
+        return Pair(true, "Username updated successfully.")
     }
 
     private suspend fun saveSession(
@@ -1089,11 +1377,16 @@ class UserManager(
         mode: DatabaseMode = DatabaseMode.LOCAL,
         cloudProvider: CloudProvider = CloudProvider.DEFAULT,
         rememberMe: Boolean = true,
-        lastIdentifier: String? = null
+        lastIdentifier: String? = null,
+        email: String? = null,
+        hasPassword: Boolean = true
     ) {
+        val cleanEmail = email?.trim()?.takeIf { it.isNotBlank() }
         context.dataStore.edit { prefs ->
             prefs[USER_ID_KEY] = userId
             prefs[USERNAME_KEY] = username
+            if (cleanEmail != null) prefs[EMAIL_KEY] = cleanEmail else prefs.remove(EMAIL_KEY)
+            prefs[HAS_PASSWORD_KEY] = hasPassword
             prefs[MUST_CHANGE_PASSWORD_KEY] = mustChangePassword
             prefs[REMEMBER_ME_KEY] = rememberMe
             if (rememberMe) {
@@ -1105,6 +1398,8 @@ class UserManager(
                 prefs[CLOUD_PROVIDER_KEY] = cloudProvider.name
                 prefs[userIdKeyFor(cloudProvider)] = userId
                 prefs[usernameKeyFor(cloudProvider)] = username
+                if (cleanEmail != null) prefs[emailKeyFor(cloudProvider)] = cleanEmail else prefs.remove(emailKeyFor(cloudProvider))
+                prefs[hasPasswordKeyFor(cloudProvider)] = hasPassword
                 prefs[mustChangePasswordKeyFor(cloudProvider)] = mustChangePassword
                 val lastKey = if (cloudProvider == CloudProvider.ARIANET) LAST_ARIANET_IDENTIFIER_KEY else LAST_SUPABASE_IDENTIFIER_KEY
                 if (!lastIdentifier.isNullOrBlank()) {
@@ -1122,6 +1417,8 @@ class UserManager(
             } else {
                 prefs[LOCAL_USER_ID_KEY] = userId
                 prefs[LOCAL_USERNAME_KEY] = username
+                if (cleanEmail != null) prefs[LOCAL_EMAIL_KEY] = cleanEmail else prefs.remove(LOCAL_EMAIL_KEY)
+                prefs[LOCAL_HAS_PASSWORD_KEY] = hasPassword
                 prefs[LOCAL_MUST_CHANGE_PASSWORD_KEY] = mustChangePassword
                 if (!lastIdentifier.isNullOrBlank()) {
                     if (rememberMe) prefs[LAST_LOCAL_IDENTIFIER_KEY] = lastIdentifier else prefs.remove(LAST_LOCAL_IDENTIFIER_KEY)
@@ -1152,6 +1449,7 @@ class UserManager(
             if (!result.success) {
                 return Pair(false, result.errorMessage ?: "Failed to delete cloud account.")
             }
+            sessionEpoch.incrementAndGet()
             // Only remove a local Room mirror row if it has no local password hash,
             // so separate Local SQLite accounts remain untouched.
             val mirrorUser = logDao.getUserById(userId)
@@ -1178,6 +1476,7 @@ class UserManager(
         if (!PasswordUtils.checkPassword(currentPassword, localUser.passwordHash)) {
             return Pair(false, "Current password is incorrect.")
         }
+        sessionEpoch.incrementAndGet()
         val attachmentPaths = (
             logDao.getAllAttachmentPathsForUser(userId) +
                 logDao.getAllLegacyAttachmentPathsForUser(userId)
@@ -1202,6 +1501,8 @@ class UserManager(
         context.dataStore.edit { prefs ->
             prefs.remove(USER_ID_KEY)
             prefs.remove(USERNAME_KEY)
+            prefs.remove(EMAIL_KEY)
+            prefs.remove(HAS_PASSWORD_KEY)
             prefs.remove(MUST_CHANGE_PASSWORD_KEY)
             if (cloudProviderToClear != null) {
                 // Only remove the active provider's isolated token & identity keys;
@@ -1209,11 +1510,15 @@ class UserManager(
                 prefs.remove(tokenKeyFor(cloudProviderToClear))
                 prefs.remove(userIdKeyFor(cloudProviderToClear))
                 prefs.remove(usernameKeyFor(cloudProviderToClear))
+                prefs.remove(emailKeyFor(cloudProviderToClear))
+                prefs.remove(hasPasswordKeyFor(cloudProviderToClear))
                 prefs.remove(mustChangePasswordKeyFor(cloudProviderToClear))
             }
             if (clearLocalSessionKeys) {
                 prefs.remove(LOCAL_USER_ID_KEY)
                 prefs.remove(LOCAL_USERNAME_KEY)
+                prefs.remove(LOCAL_EMAIL_KEY)
+                prefs.remove(LOCAL_HAS_PASSWORD_KEY)
                 prefs.remove(LOCAL_MUST_CHANGE_PASSWORD_KEY)
             }
             if (!clearLocalApiTokensForUserId.isNullOrBlank()) {
@@ -1230,6 +1535,7 @@ class UserManager(
     }
 
     suspend fun logout() {
+        sessionEpoch.incrementAndGet()
         ephemeralSessionActiveInProcess = false
         val mode = databaseMode.first()
         val activeProvider = cloudProvider.first()

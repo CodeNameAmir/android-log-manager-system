@@ -21,5 +21,9 @@ data class User(
     @ColumnInfo(name = "created_at")
     val createdAt: Long = System.currentTimeMillis(),
     @ColumnInfo(name = "must_change_password")
-    val mustChangePassword: Boolean = false
+    val mustChangePassword: Boolean = false,
+    @ColumnInfo(name = "email")
+    val email: String? = null,
+    @ColumnInfo(name = "has_password")
+    val hasPassword: Boolean = true
 )

@@ -16,7 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 
 @Database(
     entities = [User::class, Category::class, Tag::class, LogEntry::class, LogTag::class, LogAttachment::class],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class LogDatabase : RoomDatabase() {
@@ -63,6 +63,13 @@ abstract class LogDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `users` ADD COLUMN `email` TEXT")
+                db.execSQL("ALTER TABLE `users` ADD COLUMN `has_password` INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun getDatabase(context: Context, scope: CoroutineScope): LogDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -70,7 +77,7 @@ abstract class LogDatabase : RoomDatabase() {
                     LogDatabase::class.java,
                     "log_database"
                 )
-                    .addMigrations(MIGRATION_4_5)
+                    .addMigrations(MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                 INSTANCE = instance

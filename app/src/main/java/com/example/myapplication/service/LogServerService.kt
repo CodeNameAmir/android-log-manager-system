@@ -26,8 +26,11 @@ import com.example.myapplication.data.model.CloudProvider
 import com.example.myapplication.data.model.LogEntry
 import com.example.myapplication.data.model.Tag
 import com.example.myapplication.data.model.User
+import com.example.myapplication.data.supabase.SupabaseLogService
 import com.example.myapplication.data.supabase.SupabaseLoginResult
 import com.example.myapplication.data.supabase.SupabaseManager
+import com.example.myapplication.data.supabase.SupabasePasswordResetRequestResult
+import com.example.myapplication.data.supabase.SupabasePasswordResetResult
 import com.example.myapplication.util.AttachmentTooLargeException
 import com.example.myapplication.util.FileUtils
 import com.example.myapplication.util.ImportExportUtils
@@ -213,7 +216,9 @@ data class LogsListResponse(
 data class BootstrapUserResponse(
     val username: String,
     val dialect: String,
-    val must_change_password: Boolean = false
+    val must_change_password: Boolean = false,
+    val email: String? = null,
+    val has_password: Boolean = true
 )
 
 @Serializable
@@ -353,7 +358,9 @@ data class MeResponse(
     val user_id: String,
     val username: String,
     val is_admin: Boolean = false,
-    val must_change_password: Boolean = false
+    val must_change_password: Boolean = false,
+    val email: String? = null,
+    val has_password: Boolean = true
 )
 
 @Serializable
@@ -706,6 +713,7 @@ class LogServerService : Service() {
                 val bindHost = BIND_ALL_INTERFACES
                 val loginRateLimiter = InMemoryRateLimiter(maxAttempts = 10, windowMs = 60_000L)
                 val signupRateLimiter = InMemoryRateLimiter(maxAttempts = 5, windowMs = 300_000L)
+                val passwordResetRateLimiter = InMemoryRateLimiter(maxAttempts = 8, windowMs = 60_000L)
 
                 if (server != null) {
                     try {
@@ -1224,6 +1232,105 @@ class LogServerService : Service() {
                                 }
                             }
 
+                            post("/auth/request-password-reset") {
+                                try {
+                                    val clientKey = call.request.origin.remoteHost.ifBlank { "unknown" }
+                                    if (!passwordResetRateLimiter.tryAcquire(clientKey)) {
+                                        call.respond(
+                                            HttpStatusCode.TooManyRequests,
+                                            ErrorResponse("Too many reset requests. Please try again later.")
+                                        )
+                                        return@post
+                                    }
+                                    val params = call.receive<Map<String, String>>()
+                                    val email = params["email"]?.trim().orEmpty()
+                                    val turnstileToken = params["turnstile_token"]?.trim().orEmpty()
+                                    val requestedProvider = params["cloud_provider"]?.trim()
+                                    val provider = if (!requestedProvider.isNullOrBlank()) {
+                                        CloudProvider.fromKey(requestedProvider)
+                                    } else {
+                                        try {
+                                            repository.userManager.cloudProvider.first()
+                                        } catch (_: Exception) {
+                                            SupabaseManager.getActiveProvider()
+                                        }
+                                    }
+                                    when (val result = repository.supabaseLogService.requestPasswordReset(
+                                        email = email,
+                                        turnstileToken = turnstileToken,
+                                        provider = provider
+                                    )) {
+                                        is SupabasePasswordResetRequestResult.Success -> {
+                                            call.respond(
+                                                HttpStatusCode.OK,
+                                                mapOf("ok" to true, "message" to result.message)
+                                            )
+                                        }
+                                        is SupabasePasswordResetRequestResult.Failure -> {
+                                            val status = when (result.code) {
+                                                "OTP_COOLDOWN" -> HttpStatusCode.TooManyRequests
+                                                "EMAIL_DELIVERY_FAILED" -> HttpStatusCode.BadGateway
+                                                else -> HttpStatusCode.BadRequest
+                                            }
+                                            call.respond(status, ErrorResponse(result.message))
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    logDebugError("request-password-reset failed", e)
+                                    call.respond(HttpStatusCode.BadRequest, ErrorResponse("Invalid password reset request."))
+                                }
+                            }
+
+                            post("/auth/reset-password") {
+                                try {
+                                    val clientKey = call.request.origin.remoteHost.ifBlank { "unknown" }
+                                    if (!passwordResetRateLimiter.tryAcquire(clientKey)) {
+                                        call.respond(
+                                            HttpStatusCode.TooManyRequests,
+                                            ErrorResponse("Too many reset attempts. Please try again later.")
+                                        )
+                                        return@post
+                                    }
+                                    val params = call.receive<Map<String, String>>()
+                                    val email = params["email"]?.trim().orEmpty()
+                                    val code = params["code"]?.trim().orEmpty()
+                                    val newPassword = params["new_password"].orEmpty()
+                                    val requestedProvider = params["cloud_provider"]?.trim()
+                                    val provider = if (!requestedProvider.isNullOrBlank()) {
+                                        CloudProvider.fromKey(requestedProvider)
+                                    } else {
+                                        try {
+                                            repository.userManager.cloudProvider.first()
+                                        } catch (_: Exception) {
+                                            SupabaseManager.getActiveProvider()
+                                        }
+                                    }
+                                    when (val result = repository.supabaseLogService.resetPassword(
+                                        email = email,
+                                        code = code,
+                                        newPassword = newPassword,
+                                        provider = provider
+                                    )) {
+                                        is SupabasePasswordResetResult.Success -> {
+                                            call.respond(
+                                                HttpStatusCode.OK,
+                                                mapOf("ok" to true, "code" to "PASSWORD_RESET", "message" to result.message)
+                                            )
+                                        }
+                                        is SupabasePasswordResetResult.Failure -> {
+                                            val status = when (result.code) {
+                                                "RATE_LIMITED" -> HttpStatusCode.TooManyRequests
+                                                else -> HttpStatusCode.BadRequest
+                                            }
+                                            call.respond(status, ErrorResponse(result.message))
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    logDebugError("reset-password failed", e)
+                                    call.respond(HttpStatusCode.BadRequest, ErrorResponse("Invalid password reset request."))
+                                }
+                            }
+
                             run {
                                 fun getCurrentMode(session: WebSession): DatabaseMode {
                                     return try {
@@ -1337,7 +1444,9 @@ class LogServerService : Service() {
                                             user_id = session.userId,
                                             username = uname,
                                             is_admin = uname.equals("admin", ignoreCase = true),
-                                            must_change_password = user?.mustChangePassword ?: false
+                                            must_change_password = user?.mustChangePassword ?: false,
+                                            email = user?.email,
+                                            has_password = user?.hasPassword ?: true
                                         )
                                     )
                                 }
@@ -1372,7 +1481,9 @@ class LogServerService : Service() {
                                                 user = BootstrapUserResponse(
                                                     username = uname,
                                                     dialect = dialect,
-                                                    must_change_password = user?.mustChangePassword ?: false
+                                                    must_change_password = user?.mustChangePassword ?: false,
+                                                    email = user?.email,
+                                                    has_password = user?.hasPassword ?: true
                                                 ),
                                                 storage_label = storageLabel,
                                                 categories = rawCats.map { c ->
@@ -1638,7 +1749,8 @@ class LogServerService : Service() {
                                         if (localUser != null) {
                                             logDao.updateUser(
                                                 localUser.copy(
-                                                    mustChangePassword = false
+                                                    mustChangePassword = false,
+                                                    hasPassword = true
                                                 )
                                             )
                                         }
@@ -1646,17 +1758,122 @@ class LogServerService : Service() {
                                         return@post
                                     }
 
-                                    if (next.length < 6) {
-                                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("New password must be at least 6 characters"))
+                                    if (next.length < 6 || next.length > 128) {
+                                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("New password must be between 6 and 128 characters"))
                                         return@post
                                     }
                                     if (localUser != null && PasswordUtils.checkPassword(current, localUser.passwordHash)) {
                                         val nextHash = PasswordUtils.hashPassword(next)
-                                        logDao.updateUser(localUser.copy(passwordHash = nextHash, mustChangePassword = false))
+                                        logDao.updateUser(localUser.copy(passwordHash = nextHash, mustChangePassword = false, hasPassword = true))
                                         call.respond(SuccessResponse(true))
                                     } else {
                                         call.respond(HttpStatusCode.BadRequest, ErrorResponse("Invalid current password"))
                                     }
+                                }
+
+                                post("/set-password") {
+                                    val session = call.resolvedSession()!!
+                                    val mode = getCurrentMode(session)
+                                    val params = call.receive<Map<String, String>>()
+                                    val next = params["new_password"] ?: ""
+                                    if (next.length < 6 || next.length > 128) {
+                                        call.respond(
+                                            HttpStatusCode.BadRequest,
+                                            ErrorResponse("New password must be between 6 and 128 characters")
+                                        )
+                                        return@post
+                                    }
+                                    val localUser = logDao.getUserById(session.userId)
+                                    if (mode == DatabaseMode.SUPABASE) {
+                                        val provider = getSessionProvider(session)
+                                        if (!SupabaseManager.isConfigured(provider)) {
+                                            call.respond(HttpStatusCode.BadRequest, ErrorResponse("${provider.label} is not configured."))
+                                            return@post
+                                        }
+                                        val res = withSupabaseSession(session) {
+                                            repository.supabaseLogService.setPassword(next, provider = provider)
+                                        }
+                                        if (!res.success) {
+                                            call.respond(
+                                                HttpStatusCode.BadRequest,
+                                                ErrorResponse(res.errorMessage ?: "Failed to set password.")
+                                            )
+                                            return@post
+                                        }
+                                        val rotatedToken = res.newToken?.takeIf { it.isNotBlank() } ?: session.supabaseToken
+                                        call.sessions.set(session.copy(supabaseToken = rotatedToken))
+                                        if (localUser != null) {
+                                            logDao.updateUser(localUser.copy(mustChangePassword = false, hasPassword = true))
+                                        }
+                                        call.respond(SuccessResponse(true))
+                                        return@post
+                                    }
+
+                                    if (localUser == null) {
+                                        call.respond(HttpStatusCode.NotFound, ErrorResponse("Account not found."))
+                                        return@post
+                                    }
+                                    if (localUser.hasPassword) {
+                                        call.respond(
+                                            HttpStatusCode.BadRequest,
+                                            ErrorResponse("A password is already set on this account. Use change-password instead.")
+                                        )
+                                        return@post
+                                    }
+                                    val nextHash = PasswordUtils.hashPassword(next)
+                                    logDao.updateUser(localUser.copy(passwordHash = nextHash, mustChangePassword = false, hasPassword = true))
+                                    call.respond(SuccessResponse(true))
+                                }
+
+                                post("/change-username") {
+                                    val session = call.resolvedSession()!!
+                                    val mode = getCurrentMode(session)
+                                    val params = call.receive<Map<String, String>>()
+                                    val normalized = (params["new_username"] ?: params["username"] ?: "").trim().lowercase(Locale.US)
+                                    if (!SupabaseLogService.isValidCanonicalUsername(normalized)) {
+                                        call.respond(
+                                            HttpStatusCode.BadRequest,
+                                            ErrorResponse("Username must be 2–64 characters, start with a letter or number, and use only lowercase letters, numbers, dots, underscores, or hyphens.")
+                                        )
+                                        return@post
+                                    }
+                                    if (normalized == "admin") {
+                                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("The username \"admin\" is reserved."))
+                                        return@post
+                                    }
+                                    if (mode == DatabaseMode.SUPABASE) {
+                                        val provider = getSessionProvider(session)
+                                        if (!SupabaseManager.isConfigured(provider)) {
+                                            call.respond(HttpStatusCode.BadRequest, ErrorResponse("${provider.label} is not configured."))
+                                            return@post
+                                        }
+                                        val res = withSupabaseSession(session) {
+                                            repository.supabaseLogService.changeUsername(normalized, provider = provider)
+                                        }
+                                        if (!res.success) {
+                                            val status = if (res.code == "USERNAME_TAKEN") HttpStatusCode.Conflict else HttpStatusCode.BadRequest
+                                            call.respond(status, ErrorResponse(res.message?.takeIf { it.isNotBlank() } ?: "Failed to update username."))
+                                            return@post
+                                        }
+                                        val updatedName = res.username ?: normalized
+                                        call.sessions.set(session.copy(username = updatedName))
+                                        call.respond(mapOf("ok" to true, "username" to updatedName))
+                                        return@post
+                                    }
+
+                                    val localUser = logDao.getUserById(session.userId)
+                                    if (localUser == null) {
+                                        call.respond(HttpStatusCode.NotFound, ErrorResponse("Account not found."))
+                                        return@post
+                                    }
+                                    val conflict = logDao.getLocalUserByUsernameIgnoreCase(normalized)
+                                    if (conflict != null && conflict.id != session.userId) {
+                                        call.respond(HttpStatusCode.Conflict, ErrorResponse("This username is already taken."))
+                                        return@post
+                                    }
+                                    logDao.updateUser(localUser.copy(username = normalized))
+                                    call.sessions.set(session.copy(username = normalized))
+                                    call.respond(mapOf("ok" to true, "username" to normalized))
                                 }
 
                                 get("/admin/users") {

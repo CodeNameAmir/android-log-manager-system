@@ -11,6 +11,8 @@ import com.example.myapplication.data.model.CloudAuthPolicy
 import com.example.myapplication.data.model.CloudProvider
 import com.example.myapplication.data.model.CloudProviderConfig
 import com.example.myapplication.data.model.DatabaseMode
+import com.example.myapplication.data.supabase.SupabasePasswordResetRequestResult
+import com.example.myapplication.data.supabase.SupabasePasswordResetResult
 import com.example.myapplication.data.supabase.SupabaseResendOtpResult
 import com.example.myapplication.data.supabase.SupabaseSignupResult
 import com.example.myapplication.data.supabase.SupabaseVerifyEmailResult
@@ -26,7 +28,8 @@ import kotlinx.coroutines.launch
 enum class AuthScreenStep {
     SIGN_IN,
     SIGN_UP,
-    VERIFY_EMAIL
+    VERIFY_EMAIL,
+    FORGOT_PASSWORD
 }
 
 /**
@@ -141,7 +144,20 @@ class AuthViewModel(
     private val _resendCooldownSeconds = MutableStateFlow(0)
     val resendCooldownSeconds: StateFlow<Int> = _resendCooldownSeconds.asStateFlow()
 
+    private val _forgotPasswordPrefillEmail = MutableStateFlow("")
+    val forgotPasswordPrefillEmail: StateFlow<String> = _forgotPasswordPrefillEmail.asStateFlow()
+
+    private val _forgotPasswordShowResetForm = MutableStateFlow(false)
+    val forgotPasswordShowResetForm: StateFlow<Boolean> = _forgotPasswordShowResetForm.asStateFlow()
+
+    private val _forgotPasswordCooldownSeconds = MutableStateFlow(0)
+    val forgotPasswordCooldownSeconds: StateFlow<Int> = _forgotPasswordCooldownSeconds.asStateFlow()
+
+    private val _forgotPasswordTurnstileResetTrigger = MutableStateFlow(0)
+    val forgotPasswordTurnstileResetTrigger: StateFlow<Int> = _forgotPasswordTurnstileResetTrigger.asStateFlow()
+
     private var cooldownJob: Job? = null
+    private var forgotCooldownJob: Job? = null
     private val pendingAutoLogin = PendingAutoLoginBuffer()
 
     init {
@@ -172,6 +188,8 @@ class AuthViewModel(
             _emailNotVerifiedBanner.value = false
             _unverifiedEmailHint.value = ""
             _pendingVerificationEmail.value = ""
+            _forgotPasswordPrefillEmail.value = ""
+            _forgotPasswordShowResetForm.value = false
             _loginPrefillIdentifier.value = ""
             _authStep.value = AuthScreenStep.SIGN_IN
 
@@ -262,6 +280,20 @@ class AuthViewModel(
             _pendingVerificationEmail.value = candidate
         }
         _authStep.value = AuthScreenStep.VERIFY_EMAIL
+    }
+
+    fun navigateToForgotPassword(prefillEmail: String = "") {
+        clearMessages()
+        clearPendingAutoLogin()
+        _emailNotVerifiedBanner.value = false
+        _forgotPasswordPrefillEmail.value = prefillEmail.trim()
+        _forgotPasswordShowResetForm.value = false
+        _authStep.value = AuthScreenStep.FORGOT_PASSWORD
+    }
+
+    fun setForgotPasswordStep(showCodeForm: Boolean) {
+        clearMessages()
+        _forgotPasswordShowResetForm.value = showCodeForm
     }
 
     fun consumeLoginPrefillIdentifier(): String {
@@ -523,6 +555,79 @@ class AuthViewModel(
         }
     }
 
+    fun requestPasswordReset(
+        email: String,
+        turnstileToken: String,
+        onAttemptCompleted: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _loading.value = true
+            clearMessages()
+            try {
+                val provider = cloudProvider.value
+                if (!userManager.isInternetAvailable()) {
+                    _error.value = "No internet connection. Cannot reach ${provider.shortLabel} server."
+                    return@launch
+                }
+                when (val result = userManager.requestPasswordReset(email, turnstileToken)) {
+                    is SupabasePasswordResetRequestResult.Success -> {
+                        _forgotPasswordPrefillEmail.value = email.trim()
+                        _successMessage.value = result.message
+                        _forgotPasswordShowResetForm.value = true
+                        startForgotCooldown(60)
+                    }
+                    is SupabasePasswordResetRequestResult.Failure -> {
+                        _error.value = result.message
+                    }
+                }
+            } catch (e: Exception) {
+                _error.value = "Error: ${e.localizedMessage ?: "Unknown error"}"
+            } finally {
+                _forgotPasswordTurnstileResetTrigger.value += 1
+                _loading.value = false
+                onAttemptCompleted()
+            }
+        }
+    }
+
+    fun resetPassword(
+        email: String,
+        code: String,
+        newPassword: String,
+        onResetSuccess: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _loading.value = true
+            clearMessages()
+            try {
+                val provider = cloudProvider.value
+                if (!userManager.isInternetAvailable()) {
+                    _error.value = "No internet connection. Cannot reach ${provider.shortLabel} server."
+                    return@launch
+                }
+                when (val result = userManager.resetPassword(email, code, newPassword)) {
+                    is SupabasePasswordResetResult.Success -> {
+                        val cleanEmail = email.trim()
+                        clearPendingAutoLogin()
+                        _forgotPasswordShowResetForm.value = false
+                        _forgotPasswordPrefillEmail.value = ""
+                        _loginPrefillIdentifier.value = cleanEmail
+                        _successMessage.value = result.message
+                        _authStep.value = AuthScreenStep.SIGN_IN
+                        onResetSuccess(cleanEmail)
+                    }
+                    is SupabasePasswordResetResult.Failure -> {
+                        _error.value = result.message
+                    }
+                }
+            } catch (e: Exception) {
+                _error.value = "Error: ${e.localizedMessage ?: "Unknown error"}"
+            } finally {
+                _loading.value = false
+            }
+        }
+    }
+
     private fun startResendCooldown(seconds: Int) {
         cooldownJob?.cancel()
         cooldownJob = viewModelScope.launch {
@@ -532,6 +637,19 @@ class AuthViewModel(
                 delay(1_000L)
                 remaining -= 1
                 _resendCooldownSeconds.value = remaining
+            }
+        }
+    }
+
+    private fun startForgotCooldown(seconds: Int) {
+        forgotCooldownJob?.cancel()
+        forgotCooldownJob = viewModelScope.launch {
+            var remaining = seconds
+            _forgotPasswordCooldownSeconds.value = remaining
+            while (remaining > 0) {
+                delay(1_000L)
+                remaining -= 1
+                _forgotPasswordCooldownSeconds.value = remaining
             }
         }
     }
@@ -555,6 +673,7 @@ class AuthViewModel(
 
     override fun onCleared() {
         cooldownJob?.cancel()
+        forgotCooldownJob?.cancel()
         clearPendingAutoLogin()
         super.onCleared()
     }

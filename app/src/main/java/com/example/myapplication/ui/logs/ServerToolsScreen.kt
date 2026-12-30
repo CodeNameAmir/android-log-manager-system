@@ -69,6 +69,8 @@ fun ServerToolsScreen(
     val isSwitchingDatabase by viewModel.isSwitchingDatabase.collectAsState()
     val databaseSwitchError by viewModel.databaseSwitchError.collectAsState()
     val currentUsername by viewModel.currentUsername.collectAsState()
+    val currentEmail by viewModel.currentEmail.collectAsState()
+    val hasPassword by viewModel.hasPassword.collectAsState()
     val isAdmin by viewModel.isAdmin.collectAsState()
     val adminUsers by viewModel.adminUsers.collectAsState()
     val toastState by viewModel.toastState.collectAsState()
@@ -86,6 +88,8 @@ fun ServerToolsScreen(
     var showAddTagDialog by remember { mutableStateOf(false) }
     var showDeleteTagDialog by remember { mutableStateOf(false) }
     var showChangePasswordDialog by remember { mutableStateOf(false) }
+    var showSetPasswordDialog by remember { mutableStateOf(false) }
+    var showChangeUsernameDialog by remember { mutableStateOf(false) }
     var showAdminUsersDialog by remember { mutableStateOf(false) }
     var showPrivacyDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
@@ -226,6 +230,45 @@ fun ServerToolsScreen(
             onLogout = {
                 showChangePasswordDialog = false
                 showLogoutConfirmDialog = true
+            }
+        )
+    }
+
+    if (showSetPasswordDialog) {
+        SetPasswordDialog(
+            forced = false,
+            minPasswordLength = 6,
+            onDismiss = { showSetPasswordDialog = false },
+            onConfirm = { newPw, onError ->
+                viewModel.setPassword(newPw) { ok, err ->
+                    if (ok) {
+                        showSetPasswordDialog = false
+                        Toast.makeText(context, "Password set successfully", Toast.LENGTH_SHORT).show()
+                    } else {
+                        onError(err ?: "Failed to set password")
+                    }
+                }
+            },
+            onLogout = {
+                showSetPasswordDialog = false
+                showLogoutConfirmDialog = true
+            }
+        )
+    }
+
+    if (showChangeUsernameDialog) {
+        ChangeUsernameDialog(
+            currentUsername = currentUsername.orEmpty(),
+            onDismiss = { showChangeUsernameDialog = false },
+            onConfirm = { newUsername, onError ->
+                viewModel.changeUsername(newUsername) { ok, msg ->
+                    if (ok) {
+                        showChangeUsernameDialog = false
+                        Toast.makeText(context, msg ?: "Username updated successfully", Toast.LENGTH_SHORT).show()
+                    } else {
+                        onError(msg ?: "Failed to update username")
+                    }
+                }
             }
         )
     }
@@ -840,6 +883,69 @@ fun ServerToolsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column {
+                            // Account summary header
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AccountCircle,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = currentUsername?.takeIf { it.isNotBlank() } ?: "Account",
+                                        fontFamily = SpaceGroteskFontFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.sp,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("account_summary_username")
+                                    )
+                                }
+                                if (!currentEmail.isNullOrBlank()) {
+                                    Text(
+                                        text = currentEmail.orEmpty(),
+                                        fontFamily = SpaceMonoFontFamily,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .padding(start = 28.dp)
+                                            .testTag("account_summary_email")
+                                    )
+                                }
+                                if (!hasPassword) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.28f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .padding(start = 28.dp, top = 4.dp)
+                                            .testTag("account_google_only_badge")
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.account_google_only_label),
+                                            fontFamily = GeistFontFamily,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
+
                             if (isAdmin) {
                                 Surface(
                                     onClick = {
@@ -849,6 +955,7 @@ fun ServerToolsScreen(
                                     color = Color.Transparent,
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
                                         .testTag("menu_manage_users")
                                 ) {
                                     Row(
@@ -888,11 +995,66 @@ fun ServerToolsScreen(
                             }
 
                             Surface(
-                                onClick = { showChangePasswordDialog = true },
+                                onClick = { showChangeUsernameDialog = true },
                                 color = Color.Transparent,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("menu_change_password")
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("menu_change_username")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Column {
+                                            Text(
+                                                text = stringResource(R.string.account_change_username_title),
+                                                fontFamily = GeistFontFamily,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 14.sp,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = stringResource(R.string.account_change_username_subtitle),
+                                                fontFamily = GeistFontFamily,
+                                                fontSize = 12.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Default.ChevronRight,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.outline,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
+
+                            Surface(
+                                onClick = {
+                                    if (!hasPassword) showSetPasswordDialog = true else showChangePasswordDialog = true
+                                },
+                                color = Color.Transparent,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag(if (!hasPassword) "menu_set_password" else "menu_change_password")
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -908,16 +1070,30 @@ fun ServerToolsScreen(
                                         Icon(
                                             imageVector = Icons.Default.Key,
                                             contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            tint = if (!hasPassword) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.size(20.dp)
                                         )
-                                        Text(
-                                            text = "Change Password",
-                                            fontFamily = GeistFontFamily,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 14.sp,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
+                                        Column {
+                                            Text(
+                                                text = stringResource(
+                                                    if (!hasPassword) R.string.account_set_password_title
+                                                    else R.string.account_change_password_title
+                                                ),
+                                                fontFamily = GeistFontFamily,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 14.sp,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = stringResource(
+                                                    if (!hasPassword) R.string.account_set_password_subtitle
+                                                    else R.string.account_change_password_subtitle
+                                                ),
+                                                fontFamily = GeistFontFamily,
+                                                fontSize = 12.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                     }
                                     Icon(
                                         imageVector = Icons.Default.ChevronRight,

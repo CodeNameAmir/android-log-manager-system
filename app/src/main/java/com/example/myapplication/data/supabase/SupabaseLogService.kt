@@ -62,14 +62,18 @@ sealed class SupabaseConnectionStatus {
 data class SupabasePasswordChangeResult(
     val success: Boolean,
     val newToken: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val code: String? = null,
+    val user: User? = null
 )
 
 @Serializable
 data class LbUserDto(
     @SerialName("id") val id: String,
     @SerialName("username") val username: String,
-    @SerialName("must_change_password") val mustChangePassword: Boolean = false
+    @SerialName("email") val email: String? = null,
+    @SerialName("must_change_password") val mustChangePassword: Boolean = false,
+    @SerialName("has_password") val hasPassword: Boolean = true
 )
 
 @Serializable
@@ -81,7 +85,17 @@ data class LbLoginResponse(
 @Serializable
 data class LbChangePasswordResponse(
     @SerialName("ok") val ok: Boolean = false,
+    @SerialName("code") val code: String? = null,
+    @SerialName("message") val message: String? = null,
     @SerialName("token") val token: String? = null,
+    @SerialName("user") val user: LbUserDto? = null
+)
+
+@Serializable
+data class LbChangeUsernameResponse(
+    @SerialName("ok") val ok: Boolean = false,
+    @SerialName("code") val code: String? = null,
+    @SerialName("message") val message: String? = null,
     @SerialName("user") val user: LbUserDto? = null
 )
 
@@ -238,6 +252,10 @@ class SupabaseLogService(
     @Volatile
     private var sessionToken: String? = null
 
+    private val sessionEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun currentSessionEpoch(): Long = sessionEpoch.get()
+
     @Volatile
     private var tokenProvider: (suspend (CloudProvider) -> String?)? = null
 
@@ -308,6 +326,7 @@ class SupabaseLogService(
         val changed = _activeProvider.value != provider
         _activeProvider.value = provider
         if (changed) {
+            sessionEpoch.incrementAndGet()
             sessionToken = null
             cachedWorkspace = null
             _workspaceError.value = null
@@ -317,6 +336,7 @@ class SupabaseLogService(
     }
 
     fun clearActiveInMemorySession() {
+        sessionEpoch.incrementAndGet()
         sessionToken = null
         cachedWorkspace = null
         _workspaceError.value = null
@@ -351,6 +371,7 @@ class SupabaseLogService(
     fun setSessionToken(token: String?) {
         val clean = token?.takeIf { it.isNotBlank() }
         if (sessionToken != clean) {
+            sessionEpoch.incrementAndGet()
             cachedWorkspace = null
         }
         sessionToken = clean
@@ -454,10 +475,19 @@ class SupabaseLogService(
         e: Exception,
         provider: CloudProvider = effectiveProvider(),
         failedToken: String? = null,
-        source: String = "rpc"
+        source: String = "rpc",
+        requestEpoch: Long? = null
     ) {
         val raw = e.localizedMessage ?: e.message ?: ""
         if (!isSessionUnauthorizedError(raw) || inIsolatedScope.get() == true || !coroutineToken.get().isNullOrBlank()) {
+            return
+        }
+        if (requestEpoch != null && requestEpoch != sessionEpoch.get()) {
+            try {
+                Log.i(tag, "Ignoring stale UNAUTHORIZED from $source for superseded session epoch on ${provider.shortLabel}")
+            } catch (_: RuntimeException) {
+                // ignore in JVM tests
+            }
             return
         }
         val activeMemToken = sessionToken
@@ -467,6 +497,9 @@ class SupabaseLogService(
             } catch (_: RuntimeException) {
                 // ignore in JVM tests
             }
+            return
+        }
+        if (provider != _activeProvider.value) {
             return
         }
         val detail = raw
@@ -481,6 +514,7 @@ class SupabaseLogService(
         } catch (_: RuntimeException) {
             // ignore in JVM tests
         }
+        sessionEpoch.incrementAndGet()
         sessionToken = null
         cachedWorkspace = null
         try {
@@ -597,6 +631,7 @@ class SupabaseLogService(
             return status
         }
 
+        val epochAtStart = sessionEpoch.get()
         return try {
             val dto = client.postgrest.rpc(
                 function = "lb_me",
@@ -610,7 +645,13 @@ class SupabaseLogService(
             Log.e(tag, "testConnection (lb_me) failed", e)
             val raw = e.localizedMessage ?: e.message ?: ""
             val msg = formatSupabaseError(e, "lb_me")
-            handleSessionUnauthorizedIfNeeded(e, provider = provider, failedToken = token, source = "lb_me")
+            handleSessionUnauthorizedIfNeeded(
+                e,
+                provider = provider,
+                failedToken = token,
+                source = "lb_me",
+                requestEpoch = epochAtStart
+            )
             val status = if (isSessionUnauthorizedError(raw) || !hasActiveSession()) {
                 SupabaseConnectionStatus.SessionRequired(msg)
             } else {
@@ -717,7 +758,9 @@ class SupabaseLogService(
                         username = response.user.username,
                         passwordHash = "",
                         createdAt = System.currentTimeMillis(),
-                        mustChangePassword = response.user.mustChangePassword
+                        mustChangePassword = response.user.mustChangePassword,
+                        email = response.user.email?.trim()?.takeIf { it.isNotBlank() },
+                        hasPassword = response.user.hasPassword
                     ),
                     sessionToken = response.token
                 )
@@ -793,7 +836,9 @@ class SupabaseLogService(
                         username = response.user.username,
                         passwordHash = "",
                         createdAt = System.currentTimeMillis(),
-                        mustChangePassword = response.user.mustChangePassword
+                        mustChangePassword = response.user.mustChangePassword,
+                        email = response.user.email?.trim()?.takeIf { it.isNotBlank() },
+                        hasPassword = response.user.hasPassword
                     ),
                     sessionToken = response.token
                 )
@@ -1048,10 +1093,154 @@ class SupabaseLogService(
         }
     }
 
+    suspend fun requestPasswordReset(
+        email: String,
+        turnstileToken: String,
+        provider: CloudProvider = effectiveProvider()
+    ): SupabasePasswordResetRequestResult {
+        if (!configProvider.isConfigured(provider)) {
+            return SupabasePasswordResetRequestResult.Failure("${provider.label} is not configured.")
+        }
+        if (networkAvailabilityProvider?.invoke() == false) {
+            return SupabasePasswordResetRequestResult.Failure("No internet connection. Cannot reach ${provider.shortLabel} server.")
+        }
+        val cleanEmail = email.trim()
+        val cleanToken = turnstileToken.trim()
+        if (!isValidEmailSyntax(cleanEmail)) {
+            return SupabasePasswordResetRequestResult.Failure("Please enter a valid email address.", code = "INVALID_EMAIL")
+        }
+        if (cleanToken.isBlank()) {
+            return SupabasePasswordResetRequestResult.Failure("Please complete the security check before submitting.", code = "CAPTCHA_FAILED")
+        }
+
+        return try {
+            val baseUrl = configProvider.supabaseUrl(provider).trimEnd('/')
+            val anonKey = configProvider.anonKey(provider)
+            val payload = buildJsonObject {
+                put("action", "request_password_reset")
+                put("email", cleanEmail)
+                put("turnstile_token", cleanToken)
+            }.toString()
+
+            val httpResponse = httpTransport.postJson(
+                url = "$baseUrl/functions/v1/public-auth",
+                headers = edgeFunctionHeaders(anonKey),
+                jsonBody = payload
+            )
+
+            val dto = runCatching {
+                authJson.decodeFromString<PublicAuthResponseDto>(httpResponse.body)
+            }.getOrNull()
+            val code = dto?.code?.trim()?.takeIf { it.isNotBlank() }
+
+            if (httpResponse.statusCode in 200..299 && dto?.ok != false) {
+                SupabasePasswordResetRequestResult.Success(
+                    message = dto?.message?.trim()?.takeIf { it.isNotBlank() }
+                        ?: "If an account exists for that email, a password reset code has been sent."
+                )
+            } else {
+                val message = if (dto != null) {
+                    mapPublicAuthErrorMessage(code, dto.message, dto.error)
+                } else {
+                    formatSupabaseError(RuntimeException(httpResponse.body), "public-auth")
+                }
+                SupabasePasswordResetRequestResult.Failure(message = message, code = code)
+            }
+        } catch (e: Exception) {
+            safeLogError(tag, "public-auth request_password_reset failed", e)
+            SupabasePasswordResetRequestResult.Failure(formatSupabaseError(e, "public-auth"))
+        }
+    }
+
+    suspend fun resetPassword(
+        email: String,
+        code: String,
+        newPassword: String,
+        provider: CloudProvider = effectiveProvider()
+    ): SupabasePasswordResetResult {
+        if (!configProvider.isConfigured(provider)) {
+            return SupabasePasswordResetResult.Failure("${provider.label} is not configured.")
+        }
+        if (networkAvailabilityProvider?.invoke() == false) {
+            return SupabasePasswordResetResult.Failure("No internet connection. Cannot reach ${provider.shortLabel} server.")
+        }
+        val cleanEmail = email.trim()
+        val cleanCode = code.trim()
+        if (!isValidEmailSyntax(cleanEmail)) {
+            return SupabasePasswordResetResult.Failure("Please enter a valid email address.", code = "INVALID_EMAIL")
+        }
+        if (cleanCode.length != 6 || !cleanCode.all { it.isDigit() }) {
+            return SupabasePasswordResetResult.Failure("Please enter the 6-digit reset code.", code = "INVALID_OTP")
+        }
+        if (newPassword.length < 6 || newPassword.length > 128) {
+            return SupabasePasswordResetResult.Failure("New password must be between 6 and 128 characters.", code = "INVALID_PASSWORD")
+        }
+
+        return try {
+            val baseUrl = configProvider.supabaseUrl(provider).trimEnd('/')
+            val anonKey = configProvider.anonKey(provider)
+            val payload = buildJsonObject {
+                put("p_email", cleanEmail)
+                put("p_code", cleanCode)
+                put("p_new_password", newPassword)
+            }.toString()
+
+            val httpResponse = httpTransport.postJson(
+                url = "$baseUrl/rest/v1/rpc/lb_reset_password",
+                headers = rpcAuthHeaders(anonKey),
+                jsonBody = payload
+            )
+
+            if (httpResponse.statusCode in 200..299) {
+                val dto = authJson.decodeFromString<LbResetPasswordResponseDto>(httpResponse.body)
+                if (dto.ok) {
+                    SupabasePasswordResetResult.Success(
+                        message = dto.message?.trim()?.takeIf { it.isNotBlank() }
+                            ?: "Password reset successfully. You can now sign in."
+                    )
+                } else {
+                    val failureCode = dto.code?.trim()?.takeIf { it.isNotBlank() }
+                    val fallback = when (failureCode?.uppercase(Locale.US)) {
+                        "INVALID_OTP" -> "Invalid reset code. Please check the 6-digit code and try again."
+                        "OTP_EXPIRED" -> "Reset code has expired. Please request a new code."
+                        "OTP_LOCKED" -> "Too many incorrect attempts. Please request a new reset code."
+                        "INVALID_PASSWORD" -> "New password must be between 6 and 128 characters."
+                        else -> "Could not reset password. Please try again."
+                    }
+                    SupabasePasswordResetResult.Failure(
+                        message = dto.message?.trim()?.takeIf { it.isNotBlank() } ?: fallback,
+                        code = failureCode
+                    )
+                }
+            } else {
+                val errorText = extractPostgrestErrorMessage(httpResponse.body)
+                if (errorText.contains("RATE_LIMITED", ignoreCase = true)) {
+                    SupabasePasswordResetResult.Failure(
+                        message = "Too many reset attempts. Please try again later.",
+                        code = "RATE_LIMITED"
+                    )
+                } else {
+                    SupabasePasswordResetResult.Failure(
+                        message = formatSupabaseError(RuntimeException(errorText), "lb_reset_password")
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            safeLogError(tag, "lb_reset_password failed", e)
+            val raw = e.localizedMessage ?: e.message ?: ""
+            val codeTag = if (raw.contains("RATE_LIMITED", ignoreCase = true)) "RATE_LIMITED" else null
+            SupabasePasswordResetResult.Failure(
+                message = formatSupabaseError(e, "lb_reset_password"),
+                code = codeTag
+            )
+        }
+    }
+
     suspend fun fetchMe(): User? {
         val provider = effectiveProvider()
         val client = SupabaseManager.getClient(provider) ?: return null
         val token = getActiveToken() ?: return null
+        val epochAtStart = sessionEpoch.get()
         return try {
             val dto = client.postgrest.rpc(
                 function = "lb_me",
@@ -1062,11 +1251,19 @@ class SupabaseLogService(
                 username = dto.username,
                 passwordHash = "",
                 createdAt = System.currentTimeMillis(),
-                mustChangePassword = dto.mustChangePassword
+                mustChangePassword = dto.mustChangePassword,
+                email = dto.email?.trim()?.takeIf { it.isNotBlank() },
+                hasPassword = dto.hasPassword
             )
         } catch (e: Exception) {
             Log.e(tag, "lb_me failed", e)
-            handleSessionUnauthorizedIfNeeded(e, provider = provider, failedToken = token, source = "lb_me")
+            handleSessionUnauthorizedIfNeeded(
+                e,
+                provider = provider,
+                failedToken = token,
+                source = "lb_me",
+                requestEpoch = epochAtStart
+            )
             null
         }
     }
@@ -1075,6 +1272,7 @@ class SupabaseLogService(
         val token = getActiveToken()
         val isolated = inIsolatedScope.get() == true
         if (!isolated) {
+            sessionEpoch.incrementAndGet()
             sessionToken = null
             cachedWorkspace = null
         }
@@ -1102,37 +1300,280 @@ class SupabaseLogService(
 
     suspend fun changePassword(currentPassword: String, newPassword: String): SupabasePasswordChangeResult {
         val provider = effectiveProvider()
-        val client = SupabaseManager.getClient(provider)
-            ?: return SupabasePasswordChangeResult(false, errorMessage = "${provider.label} is not configured.")
+        if (!configProvider.isConfigured(provider)) {
+            return SupabasePasswordChangeResult(false, errorMessage = "${provider.label} is not configured.")
+        }
         val token = getActiveToken()
             ?: return SupabasePasswordChangeResult(false, errorMessage = "Session expired. Please sign in again.")
         if (newPassword.length < 6 || newPassword.length > 128) {
-            return SupabasePasswordChangeResult(false, errorMessage = "New password must be between 6 and 128 characters.")
+            return SupabasePasswordChangeResult(false, errorMessage = "New password must be between 6 and 128 characters.", code = "INVALID_PASSWORD")
         }
+        val epochAtStart = sessionEpoch.get()
         return try {
-            val res = client.postgrest.rpc(
-                function = "lb_change_password",
-                parameters = buildJsonObject {
-                    put("p_token", token)
-                    put("p_current_password", currentPassword)
-                    put("p_new_password", newPassword)
+            val baseUrl = configProvider.supabaseUrl(provider).trimEnd('/')
+            val anonKey = configProvider.anonKey(provider)
+            val payload = buildJsonObject {
+                put("p_token", token)
+                put("p_current_password", currentPassword)
+                put("p_new_password", newPassword)
+            }.toString()
+            val response = httpTransport.postJson(
+                url = "$baseUrl/rest/v1/rpc/lb_change_password",
+                headers = rpcAuthHeaders(anonKey),
+                jsonBody = payload
+            )
+            if (response.statusCode in 200..299) {
+                val res = authJson.decodeFromString<LbChangePasswordResponse>(response.body)
+                if (res.ok && !res.token.isNullOrBlank()) {
+                    if (inIsolatedScope.get() != true && coroutineToken.get().isNullOrBlank()) {
+                        setSessionToken(res.token)
+                        tokenUpdatedListener?.invoke(provider, res.token)
+                        refreshSignal.tryEmit(Unit)
+                    }
+                    val mappedUser = res.user?.let {
+                        User(
+                            id = it.id,
+                            username = it.username,
+                            passwordHash = "",
+                            mustChangePassword = it.mustChangePassword,
+                            email = it.email?.trim()?.takeIf { e -> e.isNotBlank() },
+                            hasPassword = it.hasPassword
+                        )
+                    }
+                    SupabasePasswordChangeResult(
+                        success = true,
+                        newToken = res.token,
+                        code = res.code,
+                        user = mappedUser
+                    )
+                } else {
+                    SupabasePasswordChangeResult(
+                        false,
+                        errorMessage = res.message?.takeIf { it.isNotBlank() } ?: "Current password is incorrect.",
+                        code = res.code
+                    )
                 }
-            ).decodeAs<LbChangePasswordResponse>()
-
-            if (res.ok && !res.token.isNullOrBlank()) {
-                if (inIsolatedScope.get() != true && coroutineToken.get().isNullOrBlank()) {
-                    setSessionToken(res.token)
-                    tokenUpdatedListener?.invoke(provider, res.token)
-                    refreshSignal.tryEmit(Unit)
-                }
-                SupabasePasswordChangeResult(success = true, newToken = res.token)
             } else {
-                SupabasePasswordChangeResult(false, errorMessage = "Failed to update password.")
+                val errText = extractPostgrestErrorMessage(response.body)
+                handleSessionUnauthorizedIfNeeded(
+                    RuntimeException(errText),
+                    provider = provider,
+                    failedToken = token,
+                    source = "lb_change_password",
+                    requestEpoch = epochAtStart
+                )
+                SupabasePasswordChangeResult(false, errorMessage = formatSupabaseError(RuntimeException(errText), "lb_change_password"))
             }
         } catch (e: Exception) {
-            Log.e(tag, "lb_change_password failed", e)
-            handleSessionUnauthorizedIfNeeded(e, provider = provider, failedToken = token, source = "lb_change_password")
+            safeLogError(tag, "lb_change_password failed", e)
+            handleSessionUnauthorizedIfNeeded(
+                e,
+                provider = provider,
+                failedToken = token,
+                source = "lb_change_password",
+                requestEpoch = epochAtStart
+            )
             SupabasePasswordChangeResult(false, errorMessage = formatSupabaseError(e, "lb_change_password"))
+        }
+    }
+
+    suspend fun setPassword(
+        newPassword: String,
+        provider: CloudProvider = effectiveProvider()
+    ): SupabasePasswordChangeResult {
+        if (!configProvider.isConfigured(provider)) {
+            return SupabasePasswordChangeResult(false, errorMessage = "${provider.label} is not configured.")
+        }
+        val token = getActiveToken()
+            ?: return SupabasePasswordChangeResult(false, errorMessage = "Session expired. Please sign in again.")
+        if (newPassword.length < 6 || newPassword.length > 128) {
+            return SupabasePasswordChangeResult(
+                false,
+                errorMessage = "New password must be between 6 and 128 characters.",
+                code = "INVALID_PASSWORD"
+            )
+        }
+        val epochAtStart = sessionEpoch.get()
+        return try {
+            val baseUrl = configProvider.supabaseUrl(provider).trimEnd('/')
+            val anonKey = configProvider.anonKey(provider)
+            val payload = buildJsonObject {
+                put("p_token", token)
+                put("p_new_password", newPassword)
+            }.toString()
+            val response = httpTransport.postJson(
+                url = "$baseUrl/rest/v1/rpc/lb_set_password",
+                headers = rpcAuthHeaders(anonKey),
+                jsonBody = payload
+            )
+            if (response.statusCode in 200..299) {
+                val res = authJson.decodeFromString<LbChangePasswordResponse>(response.body)
+                if (res.ok && !res.token.isNullOrBlank()) {
+                    if (inIsolatedScope.get() != true && coroutineToken.get().isNullOrBlank()) {
+                        setSessionToken(res.token)
+                        tokenUpdatedListener?.invoke(provider, res.token)
+                        refreshSignal.tryEmit(Unit)
+                    }
+                    val mappedUser = res.user?.let {
+                        User(
+                            id = it.id,
+                            username = it.username,
+                            passwordHash = "",
+                            mustChangePassword = it.mustChangePassword,
+                            email = it.email?.trim()?.takeIf { e -> e.isNotBlank() },
+                            hasPassword = it.hasPassword
+                        )
+                    }
+                    SupabasePasswordChangeResult(
+                        success = true,
+                        newToken = res.token,
+                        code = res.code,
+                        user = mappedUser
+                    )
+                } else {
+                    val code = res.code?.trim()?.takeIf { it.isNotBlank() }
+                    val fallback = when (code?.uppercase(Locale.US)) {
+                        "PASSWORD_ALREADY_SET" -> "A password is already set on this account. Use Change Password instead."
+                        "INVALID_PASSWORD" -> "New password must be between 6 and 128 characters."
+                        else -> "Failed to set password."
+                    }
+                    SupabasePasswordChangeResult(
+                        false,
+                        errorMessage = res.message?.takeIf { it.isNotBlank() } ?: fallback,
+                        code = code
+                    )
+                }
+            } else {
+                val errText = extractPostgrestErrorMessage(response.body)
+                handleSessionUnauthorizedIfNeeded(
+                    RuntimeException(errText),
+                    provider = provider,
+                    failedToken = token,
+                    source = "lb_set_password",
+                    requestEpoch = epochAtStart
+                )
+                SupabasePasswordChangeResult(false, errorMessage = formatSupabaseError(RuntimeException(errText), "lb_set_password"))
+            }
+        } catch (e: Exception) {
+            safeLogError(tag, "lb_set_password failed", e)
+            handleSessionUnauthorizedIfNeeded(
+                e,
+                provider = provider,
+                failedToken = token,
+                source = "lb_set_password",
+                requestEpoch = epochAtStart
+            )
+            SupabasePasswordChangeResult(false, errorMessage = formatSupabaseError(e, "lb_set_password"))
+        }
+    }
+
+    suspend fun changeUsername(
+        newUsername: String,
+        provider: CloudProvider = effectiveProvider()
+    ): SupabaseUsernameChangeResult {
+        if (!configProvider.isConfigured(provider)) {
+            return SupabaseUsernameChangeResult(false, message = "${provider.label} is not configured.")
+        }
+        val token = getActiveToken()
+            ?: return SupabaseUsernameChangeResult(false, message = "Session expired. Please sign in again.")
+        val normalized = newUsername.trim().lowercase(Locale.US)
+        if (!USERNAME_REGEX.matches(normalized)) {
+            return SupabaseUsernameChangeResult(
+                success = false,
+                code = "INVALID_USERNAME",
+                message = "Username must be 2–64 characters, start with a letter or number, and use only lowercase letters, numbers, dots, underscores, or hyphens."
+            )
+        }
+        if (normalized == "admin") {
+            return SupabaseUsernameChangeResult(
+                success = false,
+                code = "RESERVED_USERNAME",
+                message = "The username \"admin\" is reserved."
+            )
+        }
+        val epochAtStart = sessionEpoch.get()
+        return try {
+            val baseUrl = configProvider.supabaseUrl(provider).trimEnd('/')
+            val anonKey = configProvider.anonKey(provider)
+            val payload = buildJsonObject {
+                put("p_token", token)
+                put("p_new_username", normalized)
+            }.toString()
+            val response = httpTransport.postJson(
+                url = "$baseUrl/rest/v1/rpc/lb_change_username",
+                headers = rpcAuthHeaders(anonKey),
+                jsonBody = payload
+            )
+            if (response.statusCode in 200..299) {
+                val res = authJson.decodeFromString<LbChangeUsernameResponse>(response.body)
+                if (res.ok) {
+                    val mappedUser = res.user?.let {
+                        User(
+                            id = it.id,
+                            username = it.username,
+                            passwordHash = "",
+                            mustChangePassword = it.mustChangePassword,
+                            email = it.email?.trim()?.takeIf { e -> e.isNotBlank() },
+                            hasPassword = it.hasPassword
+                        )
+                    }
+                    SupabaseUsernameChangeResult(
+                        success = true,
+                        username = mappedUser?.username ?: normalized,
+                        code = res.code,
+                        message = res.message?.takeIf { it.isNotBlank() } ?: "Username updated successfully.",
+                        user = mappedUser
+                    )
+                } else {
+                    val code = res.code?.trim()?.takeIf { it.isNotBlank() }
+                    val fallback = when (code?.uppercase(Locale.US)) {
+                        "USERNAME_TAKEN" -> "This username is already taken. Please choose another."
+                        "RESERVED_USERNAME" -> "The username \"admin\" is reserved."
+                        "INVALID_USERNAME" -> "Username must be 2–64 characters and start with a letter or number."
+                        else -> "Failed to update username."
+                    }
+                    SupabaseUsernameChangeResult(
+                        success = false,
+                        code = code,
+                        message = res.message?.takeIf { it.isNotBlank() } ?: fallback
+                    )
+                }
+            } else {
+                val errText = extractPostgrestErrorMessage(response.body)
+                handleSessionUnauthorizedIfNeeded(
+                    RuntimeException(errText),
+                    provider = provider,
+                    failedToken = token,
+                    source = "lb_change_username",
+                    requestEpoch = epochAtStart
+                )
+                SupabaseUsernameChangeResult(
+                    success = false,
+                    message = formatSupabaseError(RuntimeException(errText), "lb_change_username")
+                )
+            }
+        } catch (e: Exception) {
+            safeLogError(tag, "lb_change_username failed", e)
+            handleSessionUnauthorizedIfNeeded(
+                e,
+                provider = provider,
+                failedToken = token,
+                source = "lb_change_username",
+                requestEpoch = epochAtStart
+            )
+            SupabaseUsernameChangeResult(
+                success = false,
+                message = formatSupabaseError(e, "lb_change_username")
+            )
+        }
+    }
+
+    companion object {
+        val USERNAME_REGEX = Regex("^[a-z0-9][a-z0-9._-]{1,63}$")
+
+        fun isValidCanonicalUsername(raw: String): Boolean {
+            val normalized = raw.trim().lowercase(Locale.US)
+            return USERNAME_REGEX.matches(normalized) && normalized != "admin"
         }
     }
 
